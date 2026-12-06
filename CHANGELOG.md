@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## Unreleased
+
+- [Breaking] Add `TransferFunction::HLG` (BT.2100 HLG, scene-referred) for photon-noise grain on HLG content.
+
 ## Version 0.5.0
 
 - [Breaking] Bump MSRV to Rust 1.95.
