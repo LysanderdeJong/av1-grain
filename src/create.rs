@@ -82,6 +82,11 @@ const PQ_C1: f32 = 3424. / 4096.;
 const PQ_C2: f32 = 32. * 2413. / 4096.;
 const PQ_C3: f32 = 32. * 2392. / 4096.;
 
+// BT.2100 HLG OETF constants.
+const HLG_A: f32 = 0.178_832_77;
+const HLG_B: f32 = 0.284_668_92;
+const HLG_C: f32 = 0.559_910_7;
+
 const BT1886_WHITEPOINT: f32 = 203.;
 const BT1886_BLACKPOINT: f32 = 0.1;
 const BT1886_GAMMA: f32 = 2.4;
@@ -296,6 +301,8 @@ pub enum TransferFunction {
     BT1886,
     /// For HDR content
     SMPTE2084,
+    /// For HLG (ARIB STD-B67) content. Linear is scene light, as a camera sensor sees it.
+    HLG,
 }
 
 impl TransferFunction {
@@ -315,6 +322,14 @@ impl TransferFunction {
                 let pq_pow_inv_m2 = x.powf(1. / PQ_M2);
                 (0_f32.max(pq_pow_inv_m2 - PQ_C1) / PQ_C3.mul_add(-pq_pow_inv_m2, PQ_C2))
                     .powf(1. / PQ_M1)
+            }
+            // BT.2100 inverse OETF.
+            TransferFunction::HLG => {
+                if x <= 0.5 {
+                    x * x / 3.
+                } else {
+                    (((x - HLG_C) / HLG_A).exp() + HLG_B) / 12.
+                }
             }
         }
     }
@@ -338,6 +353,14 @@ impl TransferFunction {
                 }
                 let linear_pow_m1 = x.powf(PQ_M1);
                 (PQ_C2.mul_add(linear_pow_m1, PQ_C1) / PQ_C3.mul_add(linear_pow_m1, 1.)).powf(PQ_M2)
+            }
+            // BT.2100 OETF.
+            TransferFunction::HLG => {
+                if x <= 1. / 12. {
+                    (3. * x.max(0.)).sqrt()
+                } else {
+                    HLG_A.mul_add(12_f32.mul_add(x, -HLG_B).ln(), HLG_C)
+                }
             }
         }
     }
@@ -486,5 +509,31 @@ mod tests {
                 TransferFunction::SMPTE2084.from_linear(TransferFunction::SMPTE2084.to_linear(x));
             assert!((x - res).abs() < TOLERANCE, "x={x} res={res}");
         }
+    }
+
+    #[test]
+    fn hlg_to_linear_within_range() {
+        for x in samples() {
+            let res = TransferFunction::HLG.to_linear(x);
+            assert!(
+                (-TOLERANCE..=1.0 + TOLERANCE).contains(&res),
+                "x={x} res={res}"
+            );
+        }
+    }
+
+    #[test]
+    fn hlg_to_linear_reverts_correctly() {
+        for x in samples() {
+            let res = TransferFunction::HLG.from_linear(TransferFunction::HLG.to_linear(x));
+            assert!((x - res).abs() < TOLERANCE, "x={x} res={res}");
+        }
+    }
+
+    #[test]
+    fn hlg_matches_bt2100_reference_points() {
+        // Signal 0.5 is 1/12 scene light; signal 1.0 is full scene light.
+        assert!((TransferFunction::HLG.to_linear(0.5) - 1. / 12.).abs() < TOLERANCE);
+        assert!((TransferFunction::HLG.to_linear(1.0) - 1.).abs() < 1e-4);
     }
 }
