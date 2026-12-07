@@ -21,9 +21,9 @@ use crate::{
 const LOW_POLY_NUM_PARAMS: usize = 3;
 const NOISE_MODEL_LAG: usize = 3;
 const BLOCK_NORMALIZATION: f64 = 255.0f64;
-/// Minimum colour grain strength (8-bit std) worth synthesising.
-const CHROMA_FLOOR: f64 = 0.5f64;
-/// Minimum colour grain strength relative to luma.
+/// Minimum colour grain strength relative to luma. There is no absolute floor: film colour
+/// noise sits around 0.5 (8-bit std) in dark scenes, and the per-block plane removal already
+/// keeps a denoiser's colour shifts out of the estimate (K5).
 const CHROMA_SHARE_OF_LUMA: f64 = 0.15f64;
 const INV_BLOCK_NORMALIZATION_SQUARED: f64 = 1.0f64 / (BLOCK_NORMALIZATION * BLOCK_NORMALIZATION);
 
@@ -675,17 +675,24 @@ impl NoiseModel {
             scaling_points_cb.expect("scope task should set Cb scaling points");
         let mut scaling_points_cr =
             scaling_points_cr.expect("scope task should set Cr scaling points");
-        // Colour grain only when clearly present: a denoiser's colour changes otherwise
-        // become coloured specks.
+        // Colour grain only when clearly present: below this share of luma it is estimation noise.
         let luma_strength = self.combined_state[0].strength_solver.average_strength();
-        let chroma_floor = CHROMA_FLOOR.max(CHROMA_SHARE_OF_LUMA * luma_strength);
+        let chroma_floor = CHROMA_SHARE_OF_LUMA * luma_strength;
         // Cb and Cr go together: with 4:2:0, AV1 forbids points on one chroma plane only.
+        // Either plane above the floor keeps both, as measured.
         if self.combined_state[1..]
             .iter()
-            .any(|state| state.strength_solver.average_strength() < chroma_floor)
+            .all(|state| state.strength_solver.average_strength() < chroma_floor)
         {
             scaling_points_cb.clear();
             scaling_points_cr.clear();
+        } else if scaling_points_cb.is_empty() != scaling_points_cr.is_empty() {
+            let silent = vec![[0f64, 0f64], [255f64, 0f64]];
+            if scaling_points_cb.is_empty() {
+                scaling_points_cb = silent;
+            } else {
+                scaling_points_cr = silent;
+            }
         }
 
         let mut max_scaling_value: f64 = 1.0e-4f64;
