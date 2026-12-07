@@ -805,9 +805,54 @@ mod tests {
         assert_eq!(est.segments.len(), 1);
     }
 
+    /// K9: dark-film grain, luma std 1 with Cb and Cr std 0.4 (Dune's dark shots measure
+    /// 0.46-0.58). The colour grain is real and must survive, though the old absolute floor of
+    /// 0.5 (8-bit) dropped it.
     #[test]
-    fn colour_grain_on_one_plane_drops_both() {
-        // AV1 4:2:0 forbids scaling points on only one chroma plane.
+    fn k9_faint_chroma_noise_kept() {
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let pairs: Vec<Pair> = (0..FRAMES)
+            .map(|i| {
+                let ny = white(&mut rng_for(9, i, 0), W * H, 1.0);
+                let ncb = white(&mut rng_for(9, i, 1), CW * CH, 0.4);
+                let ncr = white(&mut rng_for(9, i, 2), CW * CH, 0.4);
+                (
+                    frame(
+                        &quantize(&clean_y, &ny),
+                        &quantize(&clean_c, &ncb),
+                        &quantize(&clean_c, &ncr),
+                    ),
+                    frame(&clean_y, &clean_c, &clean_c),
+                )
+            })
+            .collect();
+        let est = estimate(&pairs, &[]);
+        let emp = empirical_by_level(&pairs, &clean_y);
+        summarize("K9", &est, Some(&emp), &STRIP_LEVELS);
+
+        let mut checks = Checks::default();
+        let seg = first_segment(&est);
+        let expected = expected_std(0.4);
+        checks.rel(
+            "K9 Cb std @128",
+            grain_std(&seg.scaling_points_cb, seg.scaling_shift, 128.0),
+            expected,
+            0.2,
+        );
+        checks.rel(
+            "K9 Cr std @128",
+            grain_std(&seg.scaling_points_cr, seg.scaling_shift, 128.0),
+            expected,
+            0.2,
+        );
+        checks.finish("K9");
+    }
+
+    #[test]
+    fn colour_grain_on_one_plane_keeps_both() {
+        // AV1 4:2:0 forbids scaling points on only one chroma plane, so Cb grain alone keeps a
+        // (silent) Cr curve too.
         let clean_y = clean_luma(false);
         let clean_c = flat(CW * CH, 128);
         let pairs: Vec<Pair> = (0..8)
@@ -826,6 +871,7 @@ mod tests {
             .collect();
         let est = estimate(&pairs, &[]);
         let seg = first_segment(&est);
+        assert!(!seg.scaling_points_cb.is_empty(), "Cb grain must survive");
         assert_eq!(
             seg.scaling_points_cb.is_empty(),
             seg.scaling_points_cr.is_empty(),
