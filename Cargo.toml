@@ -150,3 +150,6 @@ unnecessary_debug_formatting = "warn"
 unwrap_used = "warn"
 # Annoyances
 uninlined_format_args = "allow"
+
+[lints.cargo]
+unused_dependencies = "deny"
