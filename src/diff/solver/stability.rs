@@ -39,6 +39,80 @@ fn taps() -> impl Iterator<Item = (isize, isize)> {
     })
 }
 
+/// Fraction of the AR template's std that survives AV1's clipping of luma grain (#442): the
+/// decoder builds a 73x82 template from Gaussian noise (std 32 in 8-bit grain units), runs the
+/// AR filter in integer arithmetic and clips every value to [-128, 127], so the clipped values
+/// feed back. A strong filter loses strength that the linear gain doesn't predict. Measured on
+/// a fixed pseudo-random template set over the region dav1d samples (rows and columns 9..72);
+/// 1 when nothing reaches the bounds, below 1 otherwise. `coeffs` are the emitted luma taps in
+/// real units, `shift` the AR coefficient shift.
+// ponytail: luma only. Chroma templates add the luma coupling before clipping; their gains and
+// strengths are small enough not to clip in practice.
+#[must_use]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed 73x82 template; taps reach at most 3 rows up and 3 columns sideways"
+)]
+pub(super) fn template_clip(coeffs: &[f64], shift: u8) -> f64 {
+    const H: usize = 73;
+    const W: usize = 82;
+    const TEMPLATES: usize = 16;
+    let taps: Vec<((isize, isize), i64)> = taps()
+        .zip(coeffs)
+        .map(|(t, &c)| (t, (c * f64::from(1u16 << shift)).round() as i64))
+        .filter(|&(_, c)| c != 0)
+        .collect();
+    if taps.is_empty() {
+        return 1.0;
+    }
+    let round = 1i64 << (shift - 1);
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut uniform = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let (mut clipped, mut free) = ([0f64; 2], [0f64; 2]);
+    for _ in 0..TEMPLATES {
+        let noise: Vec<i64> = std::iter::repeat_with(|| {
+            let g =
+                (-2.0 * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos() * 512.0;
+            (g.round() as i64) >> 4
+        })
+        .take(H * W)
+        .collect();
+        for (clip, acc) in [(true, &mut clipped), (false, &mut free)] {
+            let mut g = noise.clone();
+            for y in 3..H {
+                for x in 3..W - 3 {
+                    let sum: i64 = taps
+                        .iter()
+                        .map(|&((dy, dx), c)| {
+                            c * g[(y as isize + dy) as usize * W + (x as isize + dx) as usize]
+                        })
+                        .sum();
+                    let v = g[y * W + x] + ((sum + round) >> shift);
+                    g[y * W + x] = if clip { v.clamp(-128, 127) } else { v };
+                }
+            }
+            for y in 9..72 {
+                for &v in &g[y * W + 9..y * W + 72] {
+                    acc[0] += v as f64;
+                    acc[1] += (v * v) as f64;
+                }
+            }
+        }
+    }
+    let n = (TEMPLATES * 63 * 63) as f64;
+    let std = |[s, ss]: [f64; 2]| (ss / n - (s / n).powi(2)).max(0.0).sqrt();
+    if std(free) > 0.0 {
+        std(clipped) / std(free)
+    } else {
+        1.0
+    }
+}
+
 fn tap_count() -> usize {
     taps().count()
 }
@@ -180,6 +254,7 @@ pub(super) fn impulse_metrics(coeffs: &[f64]) -> Option<Metrics> {
 mod tests {
     use super::{
         MAX_GAIN, MAX_LOW_SHARE, MAX_TAIL, acceptable, impulse_metrics, stabilize, tap_count, taps,
+        template_clip,
     };
 
     fn filter(set: &[((isize, isize), f64)]) -> Vec<f64> {
@@ -265,6 +340,20 @@ mod tests {
         assert!(!acceptable(&filter(&[(LEFT, 1.05)])));
         assert!(!acceptable(&filter(&[(LEFT, 0.6), (TOP, 0.6)])));
         assert!(!acceptable(&filter(&[(LEFT, f64::NAN)])));
+    }
+
+    /// #442: white or weak filters never reach AV1's template bounds; a strong horizontal
+    /// AR(1) does, and loses strength through the clipped values it feeds back.
+    #[test]
+    fn template_clipping_takes_strength_from_strong_filters_only() {
+        let mut coeffs = [0f64; 24];
+        assert_eq!(template_clip(&coeffs, 7), 1.0);
+        coeffs[23] = 0.3;
+        assert!(template_clip(&coeffs, 7) > 0.999);
+        coeffs[23] = 0.88;
+        let strong = template_clip(&coeffs, 7);
+        assert!((0.85..0.97).contains(&strong), "{strong}");
+        assert_eq!(template_clip(&coeffs, 7), strong, "deterministic");
     }
 
     #[test]

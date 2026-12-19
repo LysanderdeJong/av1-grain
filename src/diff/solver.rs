@@ -340,10 +340,28 @@ fn scale_equation_system(eqns: &mut EquationSystem, scale: f64) {
 
 /// Quantize-and-check rounds before the table falls back to white grain.
 const MAX_QUANTIZE_STEPS: usize = 400;
+/// Shrink step for a quantized filter that left the limits. Rounding to the coefficient grid
+/// moves a filter only slightly, so the float fit's 10% step would overshoot: on a near-limit
+/// coarse fit it cut the emitted filter to 85% of the fit (#442).
+const EMIT_SHRINK: f64 = 0.98f64;
+/// Template clipping below this loss is left uncompensated, so filters that barely clip keep
+/// their tables.
+const MIN_CLIP_LOSS: f64 = 0.005f64;
 
 /// Rounds for the chroma coupling and the emitted gains to agree. The shift only moves down
 /// (9 to 6), so it settles within four rounds plus one to confirm.
 const MAX_COUPLING_ROUNDS: usize = 8;
+
+/// Share of the emitted luma filter's std that AV1's template clipping keeps
+/// ([`stability::template_clip`]); 1 when it loses less than [`MIN_CLIP_LOSS`].
+fn luma_clip(emitted: &[f64], shift: u8) -> f64 {
+    let clip = stability::template_clip(emitted, shift);
+    if clip < 1.0 - MIN_CLIP_LOSS {
+        clip
+    } else {
+        1.0
+    }
+}
 
 /// The gain AR synthesis applies with `coeffs`, as the strength fit divides by it: at least 1.
 /// Layouts without an impulse response count as 1.
@@ -742,8 +760,17 @@ impl NoiseModel {
             let (shift, y, cb, cr, emitted) =
                 self.emit_ar_coeffs(ar.clone(), corr, n_coeff, max_shift);
             max_shift = shift;
-            let gain_ratio: [f64; 3] =
-                [0, 1, 2].map(|c| *get_dbg(&fitted_gain, c) / synthesis_gain(get_dbg(&emitted, c)));
+            // Luma also loses what AV1's template clipping takes (#442).
+            let clip = luma_clip(get_dbg(&emitted, 0), shift);
+            let gain_ratio: [f64; 3] = [0, 1, 2].map(|c| {
+                let emitted_gain = synthesis_gain(get_dbg(&emitted, c));
+                *get_dbg(&fitted_gain, c)
+                    / if c == 0 {
+                        emitted_gain * clip
+                    } else {
+                        emitted_gain
+                    }
+            });
             let next = [1, 2].map(|c| get_dbg(&gain_ratio, 0) / get_dbg(&gain_ratio, c));
             rounds += 1;
             if next == corr_scale || rounds >= MAX_COUPLING_ROUNDS {
@@ -903,7 +930,9 @@ impl NoiseModel {
             let mut emitted_ok = true;
             for (coeffs, quantized) in ar.iter_mut().zip(&emitted) {
                 if !stability::acceptable(quantized) {
-                    stability::shrink(coeffs);
+                    for c in coeffs.iter_mut() {
+                        *c *= EMIT_SHRINK;
+                    }
                     emitted_ok = false;
                 }
             }
@@ -2094,7 +2123,8 @@ mod tests {
         f64::from(points[i][1]) / f64::from(1u16 << (seg.scaling_shift - 5))
     }
 
-    /// Synthesised luma grain std at level 128 of a table: scaling value x emitted filter gain.
+    /// Synthesised luma grain std at level 128 of a table: scaling value x emitted filter gain x
+    /// the share AV1's template clipping keeps.
     fn synthesised_std(seg: &GrainTableSegment) -> (f64, Vec<f64>) {
         let scale = f64::from(1u16 << seg.ar_coeff_shift);
         let emitted: Vec<f64> = seg
@@ -2103,7 +2133,8 @@ mod tests {
             .map(|&c| f64::from(c) / scale)
             .collect();
         let value = scaling_at_128(seg, &seg.scaling_points_y);
-        (value * synthesis_gain(&emitted), emitted)
+        let clip = luma_clip(&emitted, seg.ar_coeff_shift);
+        (value * synthesis_gain(&emitted) * clip, emitted)
     }
 
     #[test]
