@@ -405,6 +405,55 @@ fn estimate10(pairs: &[(Frame<u16>, Frame<u16>)]) -> Estimate {
     }
 }
 
+/// Padding `(left, right, top, bottom)` of a luma plane; chroma follows the subsampling.
+type Padding = (usize, usize, usize, usize);
+
+/// A 4:2:0 frame with the given padding, its visible planes copied from `y` and `c`.
+fn padded<T: av1_grain::v_frame::pixel::Pixel>(
+    bit_depth: u8,
+    (l, r, t, b): Padding,
+    y: &[T],
+    c: &[T],
+) -> Frame<T> {
+    let mut f: Frame<T> = FrameBuilder::new(W, H, ChromaSubsampling::Yuv420, bit_depth)
+        .luma_padding_left(l)
+        .luma_padding_right(r)
+        .luma_padding_top(t)
+        .luma_padding_bottom(b)
+        .build()
+        .expect("padded 4:2:0 frame builds");
+    f.y_plane.copy_from_slice(y).expect("luma length is W*H");
+    for plane in [f.u_plane.as_mut(), f.v_plane.as_mut()] {
+        plane
+            .expect("4:2:0 has chroma")
+            .copy_from_slice(c)
+            .expect("chroma length is CW*CH");
+    }
+    assert!(
+        f.y_plane.pixels().eq(y.iter().copied()),
+        "visible luma round-trips"
+    );
+    f
+}
+
+fn estimate_pairs<T, U>(
+    pairs: &[(Frame<T>, Frame<U>)],
+    source_bd: usize,
+    denoised_bd: usize,
+) -> Vec<GrainTableSegment>
+where
+    T: av1_grain::v_frame::pixel::Pixel + Send + Sync,
+    U: av1_grain::v_frame::pixel::Pixel + Send + Sync,
+{
+    let mut generator = DiffGenerator::new(Rational64::new(24, 1), source_bd, denoised_bd);
+    for (src, den) in pairs {
+        generator
+            .diff_frame(src, den)
+            .expect("frames of equal size");
+    }
+    generator.finish()
+}
+
 fn first_segment(est: &Estimate) -> &GrainTableSegment {
     est.segments
         .first()
@@ -1077,5 +1126,64 @@ mod tests {
             );
         }
         checks.finish("K10");
+    }
+
+    /// K12: the estimate does not depend on how the caller's frames are laid out in memory:
+    /// padded 10-bit source or denoised, and an 8-bit source against a padded 10-bit denoised
+    /// copy, give the same table as unpadded 10-bit frames with the same pixels (#428 review).
+    #[test]
+    fn k12_frame_padding_and_mixed_bit_depths_do_not_change_the_estimate() {
+        const NONE: Padding = (0, 0, 0, 0);
+        const WIDE: Padding = (8, 40, 4, 6);
+        const RIGHT: Padding = (0, 24, 0, 0);
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let up = |v: &[u8]| v.iter().map(|&x| 4 * u16::from(x)).collect::<Vec<u16>>();
+        // Grain rounded to 8-bit codes, so the 8-bit source carries the same pixels.
+        let noisy: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                let noise = ar1_rows(&mut rng_for(12, i, 0), W, H, 0.5, 3.0);
+                quantize(&clean_y, &noise)
+            })
+            .collect();
+        let (den_y, den_c) = (up(&clean_y), up(&clean_c));
+        let pairs10 = |sp: Padding, dp: Padding| -> Vec<(Frame<u16>, Frame<u16>)> {
+            noisy
+                .iter()
+                .map(|y| {
+                    (
+                        padded(10, sp, &up(y), &den_c),
+                        padded(10, dp, &den_y, &den_c),
+                    )
+                })
+                .collect()
+        };
+        let reference = estimate_pairs(&pairs10(NONE, NONE), 10, 10);
+        assert!(!reference.is_empty());
+        for (name, sp, dp) in [
+            ("padded denoised", NONE, RIGHT),
+            ("padded source", WIDE, NONE),
+            ("both padded differently", WIDE, RIGHT),
+        ] {
+            assert_eq!(
+                estimate_pairs(&pairs10(sp, dp), 10, 10),
+                reference,
+                "{name}"
+            );
+        }
+        let mixed: Vec<(Frame<u8>, Frame<u16>)> = noisy
+            .iter()
+            .map(|y| {
+                (
+                    padded(8, NONE, y, &clean_c),
+                    padded(10, RIGHT, &den_y, &den_c),
+                )
+            })
+            .collect();
+        assert_eq!(
+            estimate_pairs(&mixed, 8, 10),
+            reference,
+            "8-bit source, padded 10-bit denoised"
+        );
     }
 }

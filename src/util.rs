@@ -18,8 +18,6 @@ pub fn frame_into_q2<T: Pixel + Send + Sync>(
     frame: &Frame<T>,
     bit_depth: usize,
 ) -> Cow<'_, Frame<u16>> {
-    use v_frame::{chroma::ChromaSubsampling, frame::FrameBuilder};
-
     assert!(
         (8..=16).contains(&bit_depth),
         "bit depth {bit_depth} is not supported"
@@ -32,6 +30,14 @@ pub fn frame_into_q2<T: Pixel + Send + Sync>(
         // SAFETY: `Pixel` is implemented only for u8 and u16, and the size check rules out u8.
         return Cow::Borrowed(unsafe { &*(frame as *const Frame<T>).cast::<Frame<u16>>() });
     }
+    Cow::Owned(to_owned_q2(frame, bit_depth))
+}
+
+/// The frame as a newly allocated 10-bit frame in the default layout.
+#[cfg(feature = "diff")]
+pub fn to_owned_q2<T: Pixel + Send + Sync>(frame: &Frame<T>, bit_depth: usize) -> Frame<u16> {
+    use v_frame::{chroma::ChromaSubsampling, frame::FrameBuilder};
+
     let mut out: Frame<u16> = FrameBuilder::new(
         frame.y_plane.width(),
         frame.y_plane.height(),
@@ -65,7 +71,24 @@ pub fn frame_into_q2<T: Pixel + Send + Sync>(
             s.spawn(|_| convert_plane_to_q2(in_v, out_v, bit_depth));
         });
     }
-    Cow::Owned(out)
+    out
+}
+
+/// Whether every plane of `a` and `b` has the same stride and data origin, so one index
+/// addresses the same pixel in both.
+#[cfg(feature = "diff")]
+#[must_use]
+pub fn same_layout(a: &Frame<u16>, b: &Frame<u16>) -> bool {
+    (0..3).all(|i| match (a.plane(i), b.plane(i)) {
+        (Some(pa), Some(pb)) => {
+            let (ga, gb) = (pa.geometry(), pb.geometry());
+            ga.stride() == gb.stride()
+                && ga.data_origin() == gb.data_origin()
+                && pa.data().len() == pb.data().len()
+        }
+        (None, None) => true,
+        _ => false,
+    })
 }
 
 #[cfg(feature = "diff")]
