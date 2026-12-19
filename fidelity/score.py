@@ -8,6 +8,9 @@ Each case directory <run_dir>/<case>/ holds clean.y4m, source.y4m, one or more
 *.tbl grain tables and an optional meta.json. The true grain is source - clean.
 The synthesized grain is dav1d(grain on) - dav1d(grain off) for the output of
 grav1synth applying each table to a clean AV1 encode of clean.y4m.
+
+meta.json may carry the estimator counters written by main.rs: "fork" (frames,
+frames_without_estimate, segments) and "upstream" (segments only).
 """
 from __future__ import annotations
 
@@ -27,12 +30,29 @@ TILE = 64
 N_RADIAL = 8
 REP_LEVELS = (32, 64, 96, 128, 160, 192)
 FALSE_GRAIN_STD = 0.5
+FALSE_GRAIN_TEXT = f"synth Y std > {FALSE_GRAIN_STD:g}"
+ESTIMATORS = ("fork", "upstream")  # table stems whose estimator counters main.rs records
+RANGE_NAMES = ("low", "mid", "high")  # |f| < 0.125, 0.125 <= |f| < 0.25, 0.25 <= |f| <= 0.5
+SECTOR_NAMES = ("0°", "45°", "90°", "135°")  # 0° is 0 ±22.5, angles folded to [0, 180)
 NAN = float("nan")
 
 _FREQ = np.fft.fftfreq(TILE)
-_RAD = np.hypot(*np.meshgrid(_FREQ, _FREQ, indexing="ij"))
+_FY, _FX = np.meshgrid(_FREQ, _FREQ, indexing="ij")  # axis 0 = fy (rows), axis 1 = fx (columns)
+_RAD = np.hypot(_FX, _FY)
 _WIN = np.outer(np.hanning(TILE), np.hanning(TILE))
 RAD_EDGES = np.linspace(0.0, float(_RAD.max()), N_RADIAL + 1)
+_ANGLE = np.degrees(np.mod(np.arctan2(_FY, _FX), np.pi))  # folded to [0, 180)
+_RANGE_MASKS = (
+    (_RAD > 0) & (_RAD < 0.125),          # low (excludes DC)
+    (_RAD >= 0.125) & (_RAD < 0.25),      # mid
+    (_RAD >= 0.25) & (_RAD <= 0.5),       # high
+)
+_SECTOR_MASKS = (
+    (_ANGLE < 22.5) | (_ANGLE >= 157.5),   # 0 ±22.5
+    (_ANGLE >= 22.5) & (_ANGLE < 67.5),    # 45
+    (_ANGLE >= 67.5) & (_ANGLE < 112.5),   # 90
+    (_ANGLE >= 112.5) & (_ANGLE < 157.5),  # 135
+)
 
 
 def run(cmd: list[str]) -> bytes:
@@ -134,6 +154,13 @@ def pearson(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b)) / den if den > 0 else NAN
 
 
+def covariance(a: np.ndarray, b: np.ndarray) -> float:
+    """Population covariance. It is 0, not NaN, when one side is constant (silent chroma)."""
+    a = a.astype(np.float64).ravel()
+    b = b.astype(np.float64).ravel()
+    return float(np.mean((a - a.mean()) * (b - b.mean())))
+
+
 def std_by_level(grain: np.ndarray, clean_y: np.ndarray) -> dict:
     """{bin: (std, n)} for clean-luma bins of width 16 with >= MIN_BIN_SAMPLES."""
     bins = clean_y.astype(np.int32) // BIN_WIDTH
@@ -165,7 +192,8 @@ def shape_ratio(g: np.ndarray) -> float:
     return float(band_coarse.std() / band_fine.std())
 
 
-def radial_power(g: np.ndarray) -> list[float]:
+def tile_power(g: np.ndarray) -> np.ndarray:
+    """Mean |FFT|^2 of Hann-windowed TILE x TILE luma tiles (axis 0 = rows, axis 1 = columns)."""
     n, h, w = g.shape
     ty, tx = h // TILE, w // TILE
     if ty == 0 or tx == 0:
@@ -174,7 +202,10 @@ def radial_power(g: np.ndarray) -> list[float]:
              .reshape(n, ty, TILE, tx, TILE)
              .transpose(0, 1, 3, 2, 4)
              .reshape(-1, TILE, TILE))
-    power = (np.abs(np.fft.fft2(tiles * _WIN)) ** 2).mean(axis=0)
+    return (np.abs(np.fft.fft2(tiles * _WIN)) ** 2).mean(axis=0)
+
+
+def radial_power(power: np.ndarray) -> list[float]:
     out = []
     for i in range(N_RADIAL):
         m = (_RAD > RAD_EDGES[i]) & (_RAD <= RAD_EDGES[i + 1])  # excludes DC
@@ -182,17 +213,48 @@ def radial_power(g: np.ndarray) -> list[float]:
     return out
 
 
-def luma_chroma_corr(gy: np.ndarray, gc: np.ndarray) -> float:
+def angular_shares(power: np.ndarray) -> np.ndarray:
+    """Share of power in each orientation sector, one row per radial range (NaN if no power)."""
+    shares = np.full((len(RANGE_NAMES), len(SECTOR_NAMES)), NAN)
+    for r, rmask in enumerate(_RANGE_MASKS):
+        sums = np.array([power[rmask & smask].sum() for smask in _SECTOR_MASKS])
+        total = float(sums.sum())
+        if total > 0:
+            shares[r] = sums / total
+    return shares
+
+
+def angular_max_diff(shares: list, ref: list) -> float:
+    d = np.abs(np.asarray(shares, dtype=np.float64) - np.asarray(ref, dtype=np.float64))
+    return float(np.nanmax(d)) if np.isfinite(d).any() else NAN
+
+
+def aligned_luma_chroma(gy: np.ndarray, gc: np.ndarray):
+    """2x2-averaged luma grain and chroma grain, cropped to the same (n, ch, cw) size."""
     n, h, w = gy.shape
     h2, w2 = h // 2, w // 2
     l2 = gy[:, :2 * h2, :2 * w2].reshape(n, h2, 2, w2, 2).mean(axis=(2, 4))
     ch, cw = min(h2, gc.shape[1]), min(w2, gc.shape[2])
-    return pearson(l2[:, :ch, :cw], gc[:, :ch, :cw])
+    return l2[:, :ch, :cw], gc[:, :ch, :cw]
+
+
+def luma_chroma_corr(gy: np.ndarray, gc: np.ndarray) -> float:
+    return pearson(*aligned_luma_chroma(gy, gc))
+
+
+def luma_chroma_cov(gy: np.ndarray, gc: np.ndarray) -> float:
+    return covariance(*aligned_luma_chroma(gy, gc))
+
+
+def lag1_temporal(gy: np.ndarray) -> float:
+    """Correlation of each luma grain frame with the next, pooled over pixels and frame pairs."""
+    return pearson(gy[:-1], gy[1:]) if gy.shape[0] > 1 else NAN
 
 
 def measure(gy: np.ndarray, gu: np.ndarray, gv: np.ndarray, clean_y: np.ndarray) -> dict:
     per_frame_std = gy.reshape(gy.shape[0], -1).std(axis=1)
     mean_std = float(per_frame_std.mean())
+    power = tile_power(gy)
     return {
         "bins": std_by_level(gy, clean_y),
         "std_y": float(gy.std()),
@@ -200,12 +262,49 @@ def measure(gy: np.ndarray, gu: np.ndarray, gv: np.ndarray, clean_y: np.ndarray)
         "std_cr": float(gv.std()),
         "lag_h": pearson(gy[:, :, :-1], gy[:, :, 1:]),
         "lag_v": pearson(gy[:, :-1, :], gy[:, 1:, :]),
+        "temporal_lag1": lag1_temporal(gy),
         "shape": shape_ratio(gy),
-        "radial": radial_power(gy),
+        "radial": radial_power(power),
+        "angular": angular_shares(power).tolist(),
         "corr_cb": luma_chroma_corr(gy, gu),
         "corr_cr": luma_chroma_corr(gy, gv),
+        "cov_cb": luma_chroma_cov(gy, gu),
+        "cov_cr": luma_chroma_cov(gy, gv),
         "temporal": float(per_frame_std.std() / mean_std) if mean_std > 0 else NAN,
     }
+
+
+# ---------------------------------------------------------------- tables and outcomes
+
+def parse_table(path: Path) -> dict:
+    """ar_coeff_shift values from the `p` lines, and whether any scaling point is nonzero."""
+    shifts: set[int] = set()
+    nonzero = False
+    for line in path.read_text(encoding="ascii", errors="replace").splitlines():
+        tok = line.split()
+        if not tok:
+            continue
+        if tok[0] == "p":  # p <lag> <ar_coeff_shift> ...
+            shifts.add(int(tok[2]))
+        elif tok[0] in ("sY", "sCb", "sCr"):  # sY <count> x0 y0 x1 y1 ...
+            nonzero = nonzero or any(int(y) != 0 for y in tok[3::2])
+    return {"ar_shift": sorted(shifts), "nonzero": nonzero}
+
+
+def classify(nonzero: bool, counters: dict | None) -> str:
+    """Outcome of one table. `counters` is the estimator's {frames, frames_without_estimate}."""
+    if nonzero:
+        return "measured grain"
+    if not counters or "frames" not in counters or "frames_without_estimate" not in counters:
+        return "unknown"
+    if counters["frames_without_estimate"] < counters["frames"]:
+        return "measured absence"
+    return "no trustworthy observations"
+
+
+def false_grain_verdict(std_y: float) -> str:
+    """The one place the false-grain threshold is applied."""
+    return "FALSE GRAIN" if std_y > FALSE_GRAIN_STD else "ok"
 
 
 # ---------------------------------------------------------------- scoring
@@ -244,6 +343,10 @@ def score_case(case: Path, grav1synth: str) -> dict:
             raise RuntimeError(f"{out}: decoded {on[0].shape[0]}/{off[0].shape[0]} frames, expected {n_frames}")
         m = measure(grain(on[0], off[0]), grain(on[1], off[1]), grain(on[2], off[2]), cy)
         m["radial_ratio"] = [s / t if t > 0 else NAN for s, t in zip(m["radial"], truth["radial"])]
+        m["angular_max_diff"] = angular_max_diff(m["angular"], truth["angular"])
+        m.update(parse_table(tbl))
+        counters = meta.get(tbl.stem) if tbl.stem in ESTIMATORS else None
+        m["outcome"] = classify(m["nonzero"], counters)
         tables[tbl.stem] = m
     return {"meta": meta, "truth": truth, "tables": tables, "frames": n_frames, "size": (w, h)}
 
@@ -256,6 +359,14 @@ def fmt(v, spec: str = ".3f") -> str:
     if isinstance(v, float) and math.isnan(v):
         return "nan"
     return format(v, spec)
+
+
+def fmt_shares(row) -> str:
+    return "/".join(fmt(s, ".2f") for s in row)
+
+
+def fmt_shifts(shifts: list[int]) -> str:
+    return "/".join(str(s) for s in shifts) if shifts else "-"
 
 
 def representative_bins(keys: list[int]) -> list[int]:
@@ -289,6 +400,9 @@ def render_case(name: str, res: dict) -> str:
     def val_row(label: str, key: str, spec: str = ".3f"):
         rows.append((label, [fmt(truth[key], spec)] + [fmt(m[key], spec) for m in tables.values()]))
 
+    def table_row(label: str, cell):
+        rows.append((label, ["-"] + [cell(m) for m in tables.values()]))
+
     for b in representative_bins(sorted(truth["bins"])):
         lo = BIN_WIDTH * b
         n = truth["bins"][b][1]
@@ -304,13 +418,21 @@ def render_case(name: str, res: dict) -> str:
     for i in range(N_RADIAL):
         rows.append((f"radial power synth/true [{RAD_EDGES[i]:.3f}-{RAD_EDGES[i + 1]:.3f}] c/px",
                      ["-"] + [fmt(m["radial_ratio"][i]) for m in tables.values()]))
+    for r, rname in enumerate(RANGE_NAMES):
+        rows.append((f"angular share {rname} {'/'.join(SECTOR_NAMES)}",
+                     [fmt_shares(truth["angular"][r])]
+                     + [fmt_shares(m["angular"][r]) for m in tables.values()]))
+    table_row("angular max abs diff vs truth (all shares)", lambda m: fmt(m["angular_max_diff"]))
     val_row("corr(Cb, 2x2 Y grain)", "corr_cb")
+    val_row("cov(Cb, 2x2 Y grain)", "cov_cb", ".4f")
     val_row("corr(Cr, 2x2 Y grain)", "corr_cr")
+    val_row("cov(Cr, 2x2 Y grain)", "cov_cr", ".4f")
     val_row("temporal stability (Y)", "temporal")
+    val_row("lag-1 temporal corr (Y, frame t vs t+1)", "temporal_lag1")
+    table_row("ar_coeff_shift (p line)", lambda m: fmt_shifts(m["ar_shift"]))
+    table_row("outcome", lambda m: m["outcome"])
     if expect == "none":
-        rows.append(("verdict (synth Y std > 0.5)",
-                     ["-"] + ["FALSE GRAIN" if m["std_y"] > FALSE_GRAIN_STD else "ok"
-                              for m in tables.values()]))
+        table_row(f"verdict ({FALSE_GRAIN_TEXT})", lambda m: false_grain_verdict(m["std_y"]))
 
     lines.append("| metric | " + " | ".join(cols) + " |")
     lines.append("|" + "---|" * (len(cols) + 1))
@@ -319,7 +441,10 @@ def render_case(name: str, res: dict) -> str:
     lines.append("")
 
     for stem, m in tables.items():
-        if expect == "grain":
+        if expect == "grain" and m["outcome"] != "measured grain":
+            lines.append(f"- `{stem}`: NO ESTIMATE ({m['outcome']}): no nonzero scaling point, "
+                         "error vs truth not reported")
+        elif expect == "grain":
             errs = [abs(m["bins"][b][0] / truth["bins"][b][0] - 1)
                     for b in truth["bins"] if b in m["bins"] and truth["bins"][b][0] > 0]
             mean_err = sum(errs) / len(errs) if errs else NAN
@@ -329,8 +454,7 @@ def render_case(name: str, res: dict) -> str:
                 f"lag-1 h diff = {fmt(m['lag_h'] - truth['lag_h'])}; "
                 f"lag-1 v diff = {fmt(m['lag_v'] - truth['lag_v'])}")
         else:
-            flag = "FALSE GRAIN" if m["std_y"] > FALSE_GRAIN_STD else "ok"
-            lines.append(f"- `{stem}`: synth luma std = {fmt(m['std_y'])} -> {flag}")
+            lines.append(f"- `{stem}`: synth luma std = {fmt(m['std_y'])} -> {false_grain_verdict(m['std_y'])}")
     lines.append("")
     return "\n".join(lines)
 

@@ -8,7 +8,9 @@
 //! - `clean.y4m`: the picture without grain (texture the denoiser removed counts as picture),
 //! - `source.y4m`: clean + grain; the true grain is `source - clean`,
 //! - `fork.tbl`, `upstream.tbl`: the estimated tables,
-//! - `meta.json`: `{"expect": "grain" | "none", "note": ...}`.
+//! - `meta.json`: `expect` ("grain" | "none"), `note`, `fork` (`frames`,
+//!   `frames_without_estimate`, `segments`) and `upstream` (`segments`; upstream has no
+//!   frame counter).
 //!
 //! The estimators get `source` and `denoised`. `denoised` is `clean`, except in the texture
 //! cases, where the denoiser also removed the texture.
@@ -95,6 +97,8 @@ struct Case {
     luma: Grain,
     chroma: Grain,
     texture: Option<Texture>,
+    /// The same noise field in every frame (the seed ignores the frame index).
+    frozen: bool,
 }
 
 fn cases() -> Vec<Case> {
@@ -106,6 +110,9 @@ fn cases() -> Vec<Case> {
     let mut aniso = [0.0; 24];
     aniso[LEFT] = 0.8;
     let aniso: &'static [f64; 24] = Box::leak(Box::new(aniso));
+    let mut precise = [0.0; 24];
+    precise[LEFT] = 0.2;
+    let precise: &'static [f64; 24] = Box::leak(Box::new(precise));
     let texture = |name, note, coverage, moving| Case {
         name,
         note,
@@ -113,6 +120,17 @@ fn cases() -> Vec<Case> {
         luma: Grain::White(8f64.sqrt()),
         chroma: Grain::None,
         texture: Some(Texture { coverage, moving }),
+        frozen: false,
+    };
+    // Chroma-threshold sweep: white luma std 3, white chroma std 3 * pct / 100.
+    let sweep = |name, note, pct: f64| Case {
+        name,
+        note,
+        picture: Picture::Strips,
+        luma: Grain::White(3.0),
+        chroma: Grain::White(3.0 * pct / 100.0),
+        texture: None,
+        frozen: false,
     };
     vec![
         Case {
@@ -122,6 +140,7 @@ fn cases() -> Vec<Case> {
             luma: Grain::White(3.0),
             chroma: Grain::None,
             texture: None,
+            frozen: false,
         },
         Case {
             name: "k11_coarse",
@@ -130,14 +149,25 @@ fn cases() -> Vec<Case> {
             luma: Grain::Ar(&COARSE, 4.0),
             chroma: Grain::None,
             texture: None,
+            frozen: false,
         },
         Case {
             name: "k13_silent_chroma",
-            note: "K11 luma grain, chroma untouched",
+            note: "precision-sensitive luma filter (single left tap 0.2), std 4; chroma untouched",
             picture: Picture::Strips,
-            luma: Grain::Ar(&COARSE, 4.0),
+            luma: Grain::Ar(precise, 4.0),
             chroma: Grain::None,
             texture: None,
+            frozen: false,
+        },
+        Case {
+            name: "k13_luma_only_control",
+            note: "K13 luma filter with white chroma std 1.0 (chroma active, despite the name): luma precision with active vs silent chroma",
+            picture: Picture::Strips,
+            luma: Grain::Ar(precise, 4.0),
+            chroma: Grain::White(1.0),
+            texture: None,
+            frozen: false,
         },
         Case {
             name: "k17_anisotropic",
@@ -146,6 +176,7 @@ fn cases() -> Vec<Case> {
             luma: Grain::Ar(aniso, 4.0),
             chroma: Grain::None,
             texture: None,
+            frozen: false,
         },
         Case {
             name: "k18_near_limit",
@@ -154,15 +185,33 @@ fn cases() -> Vec<Case> {
             luma: Grain::Ar(sep, 4.0),
             chroma: Grain::None,
             texture: None,
+            frozen: false,
         },
-        Case {
-            name: "k19_weak_chroma",
-            note: "white luma std 2, white chroma std 0.4",
-            picture: Picture::Strips,
-            luma: Grain::White(2.0),
-            chroma: Grain::White(0.4),
-            texture: None,
-        },
+        sweep(
+            "k19_chroma_10",
+            "white luma std 3, white chroma std 0.30 (10% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            10.0,
+        ),
+        sweep(
+            "k19_chroma_14",
+            "white luma std 3, white chroma std 0.42 (14% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            14.0,
+        ),
+        sweep(
+            "k19_chroma_15",
+            "white luma std 3, white chroma std 0.45 (15% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            15.0,
+        ),
+        sweep(
+            "k19_chroma_16",
+            "white luma std 3, white chroma std 0.48 (16% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            16.0,
+        ),
+        sweep(
+            "k19_chroma_20",
+            "white luma std 3, white chroma std 0.60 (20% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            20.0,
+        ),
         Case {
             name: "k20_clean",
             note: "source == denoised",
@@ -170,6 +219,16 @@ fn cases() -> Vec<Case> {
             luma: Grain::None,
             chroma: Grain::None,
             texture: None,
+            frozen: false,
+        },
+        Case {
+            name: "k21_frozen_grain",
+            note: "white luma std 3, the SAME noise field every frame (negative control: truth temporal lag-1 correlation ~1)",
+            picture: Picture::Strips,
+            luma: Grain::White(3.0),
+            chroma: Grain::None,
+            texture: None,
+            frozen: true,
         },
         texture("k15_texture_000", "white std 2.83, no texture", 0.0, true),
         texture("k15_texture_125", "white std 2.83, moving grating over 12.5% removed", 0.125, true),
@@ -291,7 +350,9 @@ fn run(case: &Case, dir: &Path) {
     let mut fork = av1_grain::DiffGenerator::new(fps, 8, 8);
     let mut upstream = av1_grain_upstream::DiffGenerator::new(fps, 8, 8);
     for i in 0..FRAMES {
-        let seed = |plane: u64| Rng::new((i as u64) << 8 ^ plane ^ 0x437 << 40);
+        // A frozen case draws every frame's noise from the seed of frame 0.
+        let frame_seed = if case.frozen { 0 } else { i as u64 };
+        let seed = |plane: u64| Rng::new(frame_seed << 8 ^ plane ^ 0x437 << 40);
         let tex = case.texture.map_or_else(|| vec![0.0; W * H], |t| texture(t, i));
         let picture_y = add(&base, &tex);
         let source_y = add(&picture_y, &grain(case.luma, &mut seed(0), W, H));
@@ -305,17 +366,29 @@ fn run(case: &Case, dir: &Path) {
         fork.diff_frame(&src, &den).expect("fork diff");
         upstream.diff_frame(&src, &den).expect("upstream diff");
     }
-    av1_grain::write_grain_table(dir.join("fork.tbl"), &fork.finish()).expect("fork table");
-    av1_grain_upstream::write_grain_table(dir.join("upstream.tbl"), &upstream.finish())
+    // `finish` consumes the generator, so the counter is read first.
+    let fork_without_estimate = fork.frames_without_estimate();
+    let fork_table = fork.finish();
+    let upstream_table = upstream.finish();
+    av1_grain::write_grain_table(dir.join("fork.tbl"), &fork_table).expect("fork table");
+    av1_grain_upstream::write_grain_table(dir.join("upstream.tbl"), &upstream_table)
         .expect("upstream table");
     let expect = if matches!((case.luma, case.chroma), (Grain::None, Grain::None)) {
         "none"
     } else {
         "grain"
     };
+    let fork_json = format!(
+        "{{\"frames\": {FRAMES}, \"frames_without_estimate\": {fork_without_estimate}, \"segments\": {}}}",
+        fork_table.len()
+    );
+    let upstream_json = format!("{{\"segments\": {}}}", upstream_table.len());
     fs::write(
         dir.join("meta.json"),
-        format!("{{\"expect\": \"{expect}\", \"note\": \"{}\"}}\n", case.note),
+        format!(
+            "{{\"expect\": \"{expect}\", \"note\": \"{}\", \"fork\": {fork_json}, \"upstream\": {upstream_json}}}\n",
+            case.note
+        ),
     )
     .expect("meta");
 }
