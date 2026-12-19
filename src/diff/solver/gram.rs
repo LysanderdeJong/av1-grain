@@ -140,13 +140,32 @@ pub(super) fn block_equations(
     let (count, su, sv) = (len as f64, su1 * h as f64, sv1 * w as f64);
     let (suu, svv, suv) = (suu1 * h as f64, svv1 * w as f64, su1 * sv1);
 
+    // Integer dot products of every input pair (upper triangle), four at a time where both
+    // sides take the i32 path: one load of `p` feeds four products.
+    let m = n + 1;
+    let vals = |input: &Input| get_dbg(values, input.start..input.start + len);
+    let mut dots = vec![0i64; m * m];
+    for (i, p) in inputs.iter().enumerate() {
+        let mut j = i;
+        while j < m {
+            let quad = get_dbg(&inputs, j..m.min(j + 4));
+            if !p.wide && quad.len() == 4 && quad.iter().all(|q| !q.wide) {
+                let products = dot4(vals(p), [0, 1, 2, 3].map(|k| vals(get_dbg(quad, k))));
+                for (k, product) in products.into_iter().enumerate() {
+                    *get_dbg_mut(&mut dots, i * m + j + k) = i64::from(product);
+                }
+                j += 4;
+            } else {
+                let q = get_dbg(&inputs, j);
+                *get_dbg_mut(&mut dots, i * m + j) = dot_any(vals(p), vals(q), p.wide || q.wide);
+                j += 1;
+            }
+        }
+    }
+
     let product = |i: usize, j: usize| {
         let (p, q) = (get_dbg(&inputs, i), get_dbg(&inputs, j));
-        let dot = dot_any(
-            get_dbg(values, p.start..p.start + len),
-            get_dbg(values, q.start..q.start + len),
-            p.wide || q.wide,
-        );
+        let dot = *get_dbg(&dots, i * m + j);
         let [ps, psu, psv] = *get_dbg(&moments, i);
         let [qs, qsu, qsv] = *get_dbg(&moments, j);
         let plane_plane = p.alpha * q.alpha * count
@@ -215,6 +234,57 @@ fn dot_any(a: &[i16], b: &[i16], wide: bool) -> i64 {
     }
 }
 
+/// Four integer dot products of `a` with each of `b`; the caller keeps every sum inside i32.
+fn dot4(a: &[i16], b: [&[i16]; 4]) -> [i32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was just checked.
+        return unsafe { dot4_avx2(a, b) };
+    }
+    b.map(|b| dot(a, b))
+}
+
+/// [`dot4`] with AVX2: 16 lanes, `a` loaded once per step for all four products.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn dot4_avx2(a: &[i16], b: [&[i16]; 4]) -> [i32; 4] {
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm256_add_epi32,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
+        _mm256_setzero_si256,
+    };
+
+    let len = b.iter().fold(a.len(), |len, b| len.min(b.len()));
+    let split = len - len % 16;
+    let mut acc = [_mm256_setzero_si256(); 4];
+    for i in (0..split).step_by(16) {
+        // SAFETY: `i + 16 <= split <= len` for `a` and every `b`.
+        unsafe {
+            let x = _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>());
+            for (acc, b) in acc.iter_mut().zip(b) {
+                let y = _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>());
+                *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(x, y));
+            }
+        }
+    }
+    let tail = get_dbg(a, split..len);
+    [0, 1, 2, 3].map(|k| {
+        let acc = *get_dbg(&acc, k);
+        let mut sum = _mm_add_epi32(
+            _mm256_castsi256_si128(acc),
+            _mm256_extracti128_si256::<1>(acc),
+        );
+        sum = _mm_add_epi32(sum, _mm_shuffle_epi32::<0b0100_1110>(sum));
+        sum = _mm_add_epi32(sum, _mm_shuffle_epi32::<0b1011_0001>(sum));
+        let b_tail = get_dbg(get_dbg(&b, k), split..len);
+        tail.iter()
+            .zip(b_tail)
+            .fold(_mm_cvtsi128_si32(sum), |total, (x, y)| {
+                total + i32::from(*x) * i32::from(*y)
+            })
+    })
+}
+
 /// Integer dot product; the caller keeps the sum inside i32.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn dot(a: &[i16], b: &[i16]) -> i32 {
@@ -250,4 +320,37 @@ pub(super) fn dot(a: &[i16], b: &[i16]) -> i32 {
         .zip(b)
         .map(|(&x, &y)| i32::from(x) * i32::from(y))
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dot, dot4};
+
+    #[test]
+    fn four_way_dot_products_match_the_scalar_sums() {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 2047) as i16 - 1023
+        };
+        for len in [0, 1, 7, 15, 16, 17, 31, 33, 169, 754, 1024] {
+            let mut v = || {
+                std::iter::repeat_with(&mut next)
+                    .take(len)
+                    .collect::<Vec<i16>>()
+            };
+            let (a, b) = (v(), [v(), v(), v(), v()]);
+            let scalar = |b: &[i16]| -> i32 {
+                a.iter()
+                    .zip(b)
+                    .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                    .sum()
+            };
+            let want = b.each_ref().map(|b| scalar(b));
+            assert_eq!(dot4(&a, b.each_ref().map(Vec::as_slice)), want, "len {len}");
+            assert_eq!(dot(&a, &b[0]), want[0], "len {len}");
+        }
+    }
 }
