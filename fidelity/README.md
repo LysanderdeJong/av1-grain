@@ -24,7 +24,7 @@ Per case, the report gives truth and each table:
   A grain case whose outcome is not `measured grain` prints `NO ESTIMATE (<outcome>)` instead of the error. `inherited` (a segment copied from an earlier shot) needs multi-shot cases, not covered here.
 - "none" cases flag `FALSE GRAIN` when synthesized luma std exceeds `FALSE_GRAIN_STD` (score.py).
 
-`meta.json` per case: `expect`, `note`, `fork` {`frames`, `frames_without_estimate`, `segments`}, `upstream` {`segments`}. The counter is read before `finish()`.
+`meta.json` per case: `expect`, `note`, `fork` {`frames`, `frames_without_estimate`, `identical_frames` (source == denoised), `segments`}, `upstream` {`segments`}. The counter is read before `finish()`.
 
 Chroma sweep: `k19_chroma_NN` has luma std 3 and chroma std 3 x NN/100. These document the estimator's 15%-of-luma chroma floor (`CHROMA_SHARE_OF_LUMA`); they do not require it.
 

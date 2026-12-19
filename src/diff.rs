@@ -181,9 +181,10 @@ impl DiffGenerator {
             self.flat_block_finder
                 .run(&source.y_plane, &denoised.y_plane)
         });
+        let at_boundary = self.boundaries.binary_search(&self.frame_count).is_ok();
         // A new shot starts without spectral history: its first frame must not qualify by
         // differing from the previous shot's last one.
-        if self.boundaries.binary_search(&self.frame_count).is_ok() {
+        if at_boundary {
             self.persistence.reset();
         }
         let num_flat_blocks = profile::time(MetricId::FlatBlockPersistence, || {
@@ -195,10 +196,7 @@ impl DiffGenerator {
         let cur_timestamp = self.frame_count as u64 * 10_000_000u64 * *self.fps.denom() as u64
             / *self.fps.numer() as u64;
         let has_boundaries = !self.boundaries.is_empty();
-        if has_boundaries
-            && self.segment_frames > 0
-            && self.boundaries.binary_search(&self.frame_count).is_ok()
-        {
+        if at_boundary && self.segment_frames > 0 {
             self.push_segment(cur_timestamp);
             self.noise_model.reset();
             self.prev_timestamp = cur_timestamp;

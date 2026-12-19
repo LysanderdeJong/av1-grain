@@ -1196,17 +1196,20 @@ mod tests {
 
     /// Shot A (frames 0-23) has white luma grain of `std_a`; shot B (24-47) is `shot_b`.
     fn two_shots(std_a: f64, shot_b: impl Fn(usize) -> Pair) -> Estimate {
-        shots(std_a, 24, shot_b)
+        shots(std_a, SHOT_A, shot_b)
     }
+
+    /// Length of shot A in [`shots`]; shot B starts at this frame.
+    const SHOT_A: usize = 24;
 
     /// Shot A (frames 0-23) has white luma grain of `std_a`; shot B is `b_len` frames of
     /// `shot_b` (called with the frame index).
     fn shots(std_a: f64, b_len: usize, shot_b: impl Fn(usize) -> Pair) -> Estimate {
         let clean_y = clean_luma(false);
         let clean_c = flat(CW * CH, 128);
-        let pairs: Vec<Pair> = (0..24 + b_len)
+        let pairs: Vec<Pair> = (0..SHOT_A + b_len)
             .map(|i| {
-                if i < 24 {
+                if i < SHOT_A {
                     let noise = white(&mut rng_for(14, i, 0), W * H, std_a);
                     (
                         frame(&quantize(&clean_y, &noise), &clean_c, &clean_c),
@@ -1217,7 +1220,7 @@ mod tests {
                 }
             })
             .collect();
-        estimate(&pairs, &[0, 24])
+        estimate(&pairs, &[0, SHOT_A])
     }
 
     /// K14: a grain shot, then a shot whose source and denoised frames are identical. The
@@ -1352,7 +1355,9 @@ mod tests {
     fn partial_removed_texture_after_grain_matches_alone() {
         for (coverage, case) in [(0.5, 21), (1.0, 22)] {
             let b_len = 6;
-            let after = shots(5.0, b_len, |i| texture_frame(case, i - 24, coverage, true));
+            let after = shots(5.0, b_len, |i| {
+                texture_frame(case, i - SHOT_A, coverage, true)
+            });
             let alone_pairs: Vec<Pair> = (0..b_len)
                 .map(|i| texture_frame(case, i, coverage, true))
                 .collect();

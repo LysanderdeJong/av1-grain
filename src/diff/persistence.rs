@@ -6,8 +6,11 @@
 //! to frame. If a bin's power is exponentially distributed (Gaussian grain) and independent
 //! between the two frames with the same mean, `r = P_t / (P_t + P_{t-1})` is uniform on (0, 1)
 //! and the power-weighted mean of `|r - 1/2|` is 1/4, for any stationary grain spectrum.
-//! Temporally correlated grain, duplicated frames, temporal denoising, changing grain strength
-//! or non-Gaussian grain can lower it. Removed structure keeps its power spectrum from frame to
+//! Temporally correlated grain, temporal denoising, changing grain strength or non-Gaussian
+//! grain can lower it. A duplicated frame only drops the blocks of that one comparison; the
+//! transitions between distinct frames still qualify. Grain frozen for a whole shot never
+//! qualifies: it can't be told apart from fixed-pattern noise or removed texture, so the shot
+//! gives no estimate and inherits. Removed structure keeps its power spectrum from frame to
 //! frame (also when it moves), so the statistic drops towards 0.
 //!
 //! A block is kept only when the same block was flat in the previous frame of the same shot and

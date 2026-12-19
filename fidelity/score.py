@@ -189,7 +189,8 @@ def gauss_blur(g: np.ndarray, sigma: float) -> np.ndarray:
 def shape_ratio(g: np.ndarray) -> float:
     band_coarse = gauss_blur(g, 1.0) - gauss_blur(g, 2.0)   # 1-2 px DoG
     band_fine = gauss_blur(g, 0.5) - gauss_blur(g, 1.0)     # 0.5-1 px DoG
-    return float(band_coarse.std() / band_fine.std())
+    fine = band_fine.std()
+    return float(band_coarse.std() / fine) if fine > 0 else float("nan")
 
 
 def tile_power(g: np.ndarray) -> np.ndarray:
