@@ -957,7 +957,13 @@ impl NoiseModel {
                 avg_luma_strength = average_strength;
             } else {
                 let y_corr_cur = get_dbg_mut(&mut y_corr, c - 1);
-                *y_corr_cur = avg_luma_strength * *get_dbg(&luma_corr, c - 1) / average_strength;
+                // A plane without measured grain has no coupling; dividing by its zero
+                // strength gives NaN, which no shift can hold.
+                *y_corr_cur = if average_strength == 0f64 {
+                    0f64
+                } else {
+                    avg_luma_strength * *get_dbg(&luma_corr, c - 1) / average_strength
+                };
                 max_coeff = max_coeff.max(*y_corr_cur);
                 min_coeff = min_coeff.min(*y_corr_cur);
             }
@@ -2056,8 +2062,9 @@ mod tests {
 
     /// A table whose luma AR filter is `coeffs` (made acceptable first, as the solve does) and
     /// whose strength was fitted for a synthesised grain std of `target` at every level.
-    /// `chroma` adds white Cb and Cr grain of that std, coupled to the luma grain by that factor.
-    fn table_for(coeffs: &[f64], target: f64, chroma: Option<(f64, f64)>) -> GrainTableSegment {
+    /// `chroma` gives Cb (then Cr) white grain of that std, coupled to the luma grain by that
+    /// factor; a missing plane has no measurements.
+    fn table_for(coeffs: &[f64], target: f64, chroma: &[(f64, f64)]) -> GrainTableSegment {
         let mut model = NoiseModel::new();
         let state = &mut model.combined_state[0];
         let x = get_dbg_mut(&mut state.eqns.x, ..24);
@@ -2073,12 +2080,10 @@ mod tests {
             assert!(state.strength_solver.solve());
         };
         fit(state, target / gain);
-        if let Some((strength, coupling)) = chroma {
-            for c in 1..3 {
-                let state = get_dbg_mut(&mut model.combined_state, c);
-                *get_dbg_mut(&mut state.eqns.x, 24) = coupling;
-                fit(state, strength);
-            }
+        for (c, &(strength, coupling)) in chroma.iter().enumerate() {
+            let state = get_dbg_mut(&mut model.combined_state, c + 1);
+            *get_dbg_mut(&mut state.eqns.x, 24) = coupling;
+            fit(state, strength);
         }
         model.get_grain_parameters(0, 1)
     }
@@ -2111,7 +2116,7 @@ mod tests {
             let left = 0.85 + 0.0005 * f64::from(step);
             let mut coeffs = [0f64; 24];
             coeffs[23] = left;
-            let seg = table_for(&coeffs, TARGET, None);
+            let seg = table_for(&coeffs, TARGET, &[]);
             let (synth, emitted) = synthesised_std(&seg);
             let m = stability::impulse_metrics(&emitted).expect("emitted filter is bounded");
             assert!(stability::within_limits(&m), "left {left}: emitted {m:?}");
@@ -2165,7 +2170,7 @@ mod tests {
             let left = 0.85 + 0.0005 * f64::from(step);
             let mut coeffs = [0f64; 24];
             coeffs[23] = left;
-            let seg = table_for(&coeffs, 4.0, Some((strength, COUPLING)));
+            let seg = table_for(&coeffs, 4.0, &[(strength, COUPLING); 2]);
             let (synth, _) = synthesised_std(&seg);
             assert!(
                 (synth / 4.0 - 1.0).abs() < 0.03,
@@ -2185,5 +2190,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn silent_chroma_keeps_the_luma_shift() {
+        // Chroma planes measured with zero grain have zero coupling. Before, 0/0 gave NaN, no
+        // shift held it, and luma fell to 1/64 steps.
+        let mut coeffs = [0f64; 24];
+        coeffs[23] = 0.2;
+        let luma_only = table_for(&coeffs, 4.0, &[]);
+        assert_eq!(luma_only.ar_coeff_shift, 9);
+        for chroma in [[(0.0, 0.0); 2], [(0.0, 0.5); 2]] {
+            let seg = table_for(&coeffs, 4.0, &chroma);
+            assert_eq!(seg.ar_coeff_shift, 9, "{chroma:?}");
+            assert_eq!(seg.ar_coeffs_y, luma_only.ar_coeffs_y, "{chroma:?}");
+            assert_eq!(
+                seg.scaling_points_y, luma_only.scaling_points_y,
+                "{chroma:?}"
+            );
+            assert_eq!(seg.ar_coeffs_cb.last(), Some(&0), "{chroma:?}");
+        }
+        // One silent plane leaves the other's coupling and the shared shift as with both active.
+        let both = table_for(&coeffs, 4.0, &[(2.0, 0.5); 2]);
+        let one = table_for(&coeffs, 4.0, &[(0.0, 0.0), (2.0, 0.5)]);
+        assert_eq!(one.ar_coeff_shift, both.ar_coeff_shift);
+        assert_eq!(one.ar_coeffs_cr.last(), both.ar_coeffs_cr.last());
+        assert_eq!(one.ar_coeffs_cb.last(), Some(&0));
+        let shift = f64::from(1u16 << one.ar_coeff_shift);
+        let corr = f64::from(*one.ar_coeffs_cr.last().expect("coupling term")) / shift;
+        let effective = corr * scaling_at_128(&one, &one.scaling_points_cr)
+            / scaling_at_128(&one, &one.scaling_points_y);
+        assert!(
+            (effective / 0.5 - 1.0).abs() < 0.04,
+            "effective coupling {effective}"
+        );
     }
 }
