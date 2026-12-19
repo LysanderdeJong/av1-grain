@@ -2,15 +2,16 @@
 //!
 //! `sum(|c|) < 1` guarantees stability but is far from necessary: real film grain fits mixed-sign
 //! filters with an absolute sum of 2-3.5 that are stable and look right. Shrinking those to the
-//! sum rule made every grain finer than the film. Filters below [`FAST_ACCEPT_ABS_SUM`] are
-//! accepted as before; above it, the filter's impulse response, run through the same raster-order
-//! recursion AV1 synthesis uses (same-row taps included), must stay bounded, compact and free of
-//! the low-frequency energy that synthesises as blotches.
+//! sum rule made every grain finer than the film. It is not sufficient either: a stable AR(1)
+//! of 0.94 still amplifies 2.9x and decays over 16+ pixels. So for the lag-3 layout the impulse
+//! response decides, run through the same raster-order recursion AV1 synthesis uses (same-row
+//! taps included): it must stay bounded, compact and free of the low-frequency energy that
+//! synthesises as blotches. Other layouts keep the sum rule.
 
 use super::NOISE_MODEL_LAG;
 
-/// Below this absolute coefficient sum a filter is always stable; accept without simulating.
-const FAST_ACCEPT_ABS_SUM: f64 = 0.95f64;
+/// Below this absolute coefficient sum a filter of an unknown layout is accepted.
+const MAX_ABS_SUM: f64 = 0.95f64;
 /// Rows of impulse response simulated below the impulse.
 const ROWS: usize = 32;
 /// Columns simulated, centred on the impulse.
@@ -26,6 +27,8 @@ const MAX_LOW_SHARE: f64 = 0.25f64;
 const BOX: usize = 8;
 /// Shrink step for a filter that fails the checks.
 const SHRINK: f64 = 0.9f64;
+/// More steps than any finite filter needs (0.9^400 is below 1e-18); then white noise.
+const MAX_SHRINK_STEPS: usize = 400;
 
 /// The `(dy, dx)` of each AR tap, in the order the coefficients are stored.
 fn taps() -> impl Iterator<Item = (isize, isize)> {
@@ -40,40 +43,53 @@ fn tap_count() -> usize {
     taps().count()
 }
 
+/// Whether the measured response is within every limit.
+#[must_use]
+pub(super) fn within_limits(m: &Metrics) -> bool {
+    m.gain <= MAX_GAIN && m.tail <= MAX_TAIL && m.low_share <= MAX_LOW_SHARE
+}
+
 /// Whether synthesising with `coeffs` gives bounded, compact, non-blotchy grain.
 #[must_use]
 pub(super) fn acceptable(coeffs: &[f64]) -> bool {
     if coeffs.iter().any(|c| !c.is_finite()) {
         return false;
     }
-    let abs_sum: f64 = coeffs.iter().map(|c| c.abs()).sum();
-    if abs_sum < FAST_ACCEPT_ABS_SUM {
-        return true;
-    }
-    // A layout we can't simulate keeps the conservative rule.
     if coeffs.len() != tap_count() {
-        return false;
+        return coeffs.iter().map(|c| c.abs()).sum::<f64>() < MAX_ABS_SUM;
     }
-    impulse_metrics(coeffs)
-        .is_some_and(|m| m.gain <= MAX_GAIN && m.tail <= MAX_TAIL && m.low_share <= MAX_LOW_SHARE)
+    impulse_metrics(coeffs).is_some_and(|m| within_limits(&m))
 }
 
-/// Shrinks `coeffs` in 10% steps until [`acceptable`]. Ends because every filter below the
-/// fast-accept sum is accepted. Non-finite coefficients become white noise (all zero).
-/// Returns whether anything changed.
-pub(super) fn make_acceptable(coeffs: &mut [f64]) -> bool {
+/// One shrink step, shared by the float fit and the quantized table filters.
+pub(super) fn shrink(coeffs: &mut [f64]) {
+    for c in coeffs.iter_mut() {
+        *c *= SHRINK;
+    }
+}
+
+/// Shrinks `coeffs` in 10% steps until [`acceptable`]; non-finite coefficients become white
+/// noise (all zero). Returns whether anything changed and, for the lag-3 layout, the metrics of
+/// the final filter.
+pub(super) fn stabilize(coeffs: &mut [f64]) -> (bool, Option<Metrics>) {
     if coeffs.iter().any(|c| !c.is_finite()) {
         coeffs.fill(0.0);
-        return true;
+        return (true, impulse_metrics(coeffs));
     }
     let mut changed = false;
-    while !acceptable(coeffs) {
-        for c in coeffs.iter_mut() {
-            *c *= SHRINK;
+    for _ in 0..MAX_SHRINK_STEPS {
+        if coeffs.len() == tap_count() {
+            if let Some(m) = impulse_metrics(coeffs).filter(within_limits) {
+                return (changed, Some(m));
+            }
+        } else if acceptable(coeffs) {
+            return (changed, None);
         }
+        shrink(coeffs);
         changed = true;
     }
-    changed
+    coeffs.fill(0.0);
+    (true, impulse_metrics(coeffs))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,7 +178,9 @@ pub(super) fn impulse_metrics(coeffs: &[f64]) -> Option<Metrics> {
 
 #[cfg(test)]
 mod tests {
-    use super::{acceptable, impulse_metrics, make_acceptable, tap_count, taps};
+    use super::{
+        MAX_GAIN, MAX_LOW_SHARE, MAX_TAIL, acceptable, impulse_metrics, stabilize, tap_count, taps,
+    };
 
     fn filter(set: &[((isize, isize), f64)]) -> Vec<f64> {
         taps()
@@ -197,6 +215,14 @@ mod tests {
         assert!((m.low_share - 1.0 / 64.0).abs() < 1e-12, "{m:?}");
     }
 
+    /// Independent of `acceptable`: the final filter's own response is within every limit.
+    fn assert_within_limits(c: &[f64], what: &str) {
+        let m = impulse_metrics(c).unwrap_or_else(|| panic!("{what}: response grows: {c:?}"));
+        assert!(m.gain <= MAX_GAIN, "{what}: gain {m:?}");
+        assert!(m.tail <= MAX_TAIL, "{what}: tail {m:?}");
+        assert!(m.low_share <= MAX_LOW_SHARE, "{what}: low share {m:?}");
+    }
+
     #[test]
     fn film_grain_fit_is_kept_whole() {
         let mut c = DUNE_2500.to_vec();
@@ -205,9 +231,10 @@ mod tests {
             abs_sum > 3.0,
             "the fit is far above the old 0.95 rule: {abs_sum}"
         );
-        let m = impulse_metrics(&c).expect("bounded");
+        let (changed, metrics) = stabilize(&mut c);
+        assert!(!changed);
+        let m = metrics.expect("lag-3 layout has metrics");
         assert!(m.gain < 1.7 && m.tail < 1e-3 && m.low_share < 0.1, "{m:?}");
-        assert!(!make_acceptable(&mut c));
         assert_eq!(c, DUNE_2500.to_vec());
     }
 
@@ -224,33 +251,41 @@ mod tests {
     }
 
     #[test]
+    fn filters_below_the_sum_rule_still_need_a_good_response() {
+        // Stable, but amplifies 2.9x and decays over 16+ pixels: streaks.
+        assert!(!acceptable(&filter(&[(LEFT, 0.94)])));
+        // Stable, but 31% of the variance is low frequency: blotches.
+        assert!(!acceptable(&filter(&[(LEFT, 0.47), (TOP, 0.47)])));
+    }
+
+    #[test]
     fn blotchy_near_unit_and_unstable_filters_are_rejected() {
-        // Low-frequency heavy: blotches.
         assert!(!acceptable(&filter(&[(LEFT, 0.49), (TOP, 0.49)])));
-        // Near-unit AR(1): streaks that barely decay.
         assert!(!acceptable(&filter(&[(LEFT, 0.97)])));
-        // Unstable.
         assert!(!acceptable(&filter(&[(LEFT, 1.05)])));
         assert!(!acceptable(&filter(&[(LEFT, 0.6), (TOP, 0.6)])));
         assert!(!acceptable(&filter(&[(LEFT, f64::NAN)])));
     }
 
     #[test]
-    fn rejected_filters_shrink_until_acceptable() {
+    fn rejected_filters_shrink_until_their_response_is_within_limits() {
         for set in [
-            vec![(LEFT, 0.6), (TOP, 0.6)],
+            vec![(LEFT, 0.94)],
+            vec![(LEFT, 0.97)],
             vec![(LEFT, 1.05)],
+            vec![(LEFT, 0.47), (TOP, 0.47)],
             vec![(LEFT, 0.49), (TOP, 0.49)],
+            vec![(LEFT, 0.6), (TOP, 0.6)],
         ] {
             let mut c = filter(&set);
-            assert!(make_acceptable(&mut c));
-            assert!(acceptable(&c), "{set:?} -> {c:?}");
-            let shrunk: f64 = c.iter().map(|x| x.abs()).sum();
-            let orig: f64 = filter(&set).iter().map(|x| x.abs()).sum();
-            assert!(shrunk < orig);
+            let (changed, metrics) = stabilize(&mut c);
+            assert!(changed, "{set:?}");
+            assert_within_limits(&c, &format!("{set:?}"));
+            let m = metrics.expect("lag-3 layout has metrics");
+            assert_eq!(Some(m.gain), impulse_metrics(&c).map(|x| x.gain));
         }
         let mut nan = filter(&[(LEFT, f64::NAN)]);
-        assert!(make_acceptable(&mut nan));
+        assert!(stabilize(&mut nan).0);
         assert!(nan.iter().all(|c| *c == 0.0));
     }
 
@@ -258,5 +293,9 @@ mod tests {
     fn unknown_layouts_keep_the_sum_rule() {
         assert!(acceptable(&[0.5, 0.4]));
         assert!(!acceptable(&[1.2, -0.5]));
+        let mut c = [0.6, 0.6];
+        let (changed, metrics) = stabilize(&mut c);
+        assert!(changed && metrics.is_none());
+        assert!(c.iter().map(|x| x.abs()).sum::<f64>() < 0.95);
     }
 }
