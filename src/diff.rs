@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::{Result, ensure};
 use num_rational::Rational64;
 use rayon::join;
@@ -7,7 +9,7 @@ use self::solver::{FlatBlockFinder, NoiseModel};
 use crate::{
     GrainTableSegment,
     profile::{self, MetricId},
-    util::frame_into_u8,
+    util::{ESTIMATOR_BIT_DEPTH, frame_into_q2, same_layout, to_owned_q2},
 };
 
 mod solver;
@@ -79,12 +81,20 @@ impl DiffGenerator {
         source: &Frame<T>,
         denoised: &Frame<U>,
     ) -> Result<()> {
-        let (source, denoised) = profile::time(MetricId::FrameConvert, || {
+        let (mut source, mut denoised) = profile::time(MetricId::FrameConvert, || {
             join(
-                || frame_into_u8(source, self.source_bit_depth),
-                || frame_into_u8(denoised, self.denoised_bit_depth),
+                || frame_into_q2(source, self.source_bit_depth),
+                || frame_into_q2(denoised, self.denoised_bit_depth),
             )
         });
+        // The solver indexes both frames with one stride per plane. Borrowed 10-bit frames keep
+        // their caller's padding, so frames laid out differently are copied to one layout.
+        if !same_layout(&source, &denoised) {
+            (source, denoised) = join(
+                || Cow::Owned(to_owned_q2(&source, ESTIMATOR_BIT_DEPTH)),
+                || Cow::Owned(to_owned_q2(&denoised, ESTIMATOR_BIT_DEPTH)),
+            );
+        }
 
         self.diff_frame_internal(&source, &denoised)
     }
@@ -121,7 +131,7 @@ impl DiffGenerator {
         self.grain_table.push(segment);
     }
 
-    fn diff_frame_internal(&mut self, source: &Frame<u8>, denoised: &Frame<u8>) -> Result<()> {
+    fn diff_frame_internal(&mut self, source: &Frame<u16>, denoised: &Frame<u16>) -> Result<()> {
         profile::time(MetricId::VerifyDimensions, || {
             verify_dimensions_match(source, denoised)
         })?;
@@ -195,7 +205,7 @@ impl PartialEq for NoiseStatus {
     }
 }
 
-fn verify_dimensions_match(source: &Frame<u8>, denoised: &Frame<u8>) -> Result<()> {
+fn verify_dimensions_match(source: &Frame<u16>, denoised: &Frame<u16>) -> Result<()> {
     let res_1 = (source.y_plane.width(), source.y_plane.height());
     let res_2 = (denoised.y_plane.width(), denoised.y_plane.height());
     ensure!(

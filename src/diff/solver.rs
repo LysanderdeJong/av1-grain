@@ -21,6 +21,10 @@ use crate::{
 
 const LOW_POLY_NUM_PARAMS: usize = 3;
 const NOISE_MODEL_LAG: usize = 3;
+/// Samples reach the estimator as 10-bit fixed point: this many steps per 8-bit code. All
+/// thresholds, bins and the scaling function stay in 8-bit codes (shot-encoder #428).
+const Q: f64 = 4.0f64;
+const INV_Q: f64 = 1.0f64 / Q;
 const BLOCK_NORMALIZATION: f64 = 255.0f64;
 /// Minimum colour grain strength relative to luma. There is no absolute floor: film colour
 /// noise sits around 0.5 (8-bit std) in dark scenes, and the per-block plane removal already
@@ -90,7 +94,7 @@ impl FlatBlockFinder {
     /// Marks blocks whose content is flat. The gradient features come from the denoised
     /// plane, so grain doesn't hide flat content and denoiser halos at edges are rejected; the
     /// variance check uses the source, to skip clipped areas that carry no grain.
-    pub fn run(&self, plane: &Plane<u8>, denoised: &Plane<u8>) -> (Vec<u8>, usize) {
+    pub fn run(&self, plane: &Plane<u16>, denoised: &Plane<u16>) -> (Vec<u8>, usize) {
         const TRACE_THRESHOLD: f64 = 0.15f64 / BLOCK_SIZE_SQUARED as f64;
         const NORM_THRESHOLD: f64 = 0.08f64 / BLOCK_SIZE_SQUARED as f64;
         // A grain std of 0.3 (8-bit): below this the block is clipped or carries no grain.
@@ -176,7 +180,7 @@ impl FlatBlockFinder {
 
     fn extract_block(
         &self,
-        plane: &Plane<u8>,
+        plane: &Plane<u16>,
         offset_x: usize,
         offset_y: usize,
         plane_result: &mut [f64; BLOCK_SIZE_SQUARED],
@@ -195,7 +199,7 @@ impl FlatBlockFinder {
                 let row = get_dbg(plane_origin, row_start..row_start + BLOCK_SIZE);
                 let out_row = get_dbg_mut(block_result, yi * BLOCK_SIZE..(yi + 1) * BLOCK_SIZE);
                 for (out, pixel) in out_row.iter_mut().zip(row.iter()) {
-                    *out = f64::from(*pixel) / BLOCK_NORMALIZATION;
+                    *out = f64::from(*pixel) * INV_Q / BLOCK_NORMALIZATION;
                 }
             }
         } else {
@@ -204,7 +208,8 @@ impl FlatBlockFinder {
                 for xi in 0..BLOCK_SIZE {
                     let x = (offset_x + xi).clamp(0, width - 1);
                     *get_dbg_mut(block_result, yi * BLOCK_SIZE + xi) =
-                        f64::from(*get_dbg(plane_origin, y * stride + x)) / BLOCK_NORMALIZATION;
+                        f64::from(*get_dbg(plane_origin, y * stride + x)) * INV_Q
+                            / BLOCK_NORMALIZATION;
                 }
             }
         }
@@ -460,8 +465,8 @@ impl NoiseModel {
 
     pub fn update(
         &mut self,
-        source: &Frame<u8>,
-        denoised: &Frame<u8>,
+        source: &Frame<u16>,
+        denoised: &Frame<u16>,
         flat_blocks: &[u8],
         allow_split: bool,
     ) -> NoiseStatus {
@@ -1031,10 +1036,10 @@ impl NoiseModel {
         model_n: usize,
         coords: &[[isize; 2]],
         state: &mut NoiseModelState,
-        source: &Plane<u8>,
-        denoised: &Plane<u8>,
-        alt_source: Option<&Plane<u8>>,
-        alt_denoised: Option<&Plane<u8>>,
+        source: &Plane<u16>,
+        denoised: &Plane<u16>,
+        alt_source: Option<&Plane<u16>>,
+        alt_denoised: Option<&Plane<u16>>,
         frame_dims: (usize, usize),
         flat_blocks: &[u8],
         flat_block_indices: &[usize],
@@ -1113,10 +1118,10 @@ impl NoiseModel {
         model_n: usize,
         coords: &[[isize; 2]],
         state: &mut NoiseModelState,
-        source: &Plane<u8>,
-        denoised: &Plane<u8>,
-        alt_source: Option<&Plane<u8>>,
-        alt_denoised: Option<&Plane<u8>>,
+        source: &Plane<u16>,
+        denoised: &Plane<u16>,
+        alt_source: Option<&Plane<u16>>,
+        alt_denoised: Option<&Plane<u16>>,
         frame_dims: (usize, usize),
         flat_blocks: &[u8],
         flat_block_indices: &[usize],
@@ -1252,9 +1257,9 @@ impl NoiseModel {
         channel: usize,
         model_n: usize,
         state: &mut NoiseModelState,
-        source: &Plane<u8>,
-        denoised: &Plane<u8>,
-        alt_source: Option<&Plane<u8>>,
+        source: &Plane<u16>,
+        denoised: &Plane<u16>,
+        alt_source: Option<&Plane<u16>>,
         frame_dims: (usize, usize),
         _flat_blocks: &[u8],
         flat_block_indices: &[usize],
@@ -1738,9 +1743,9 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     fn per_pixel_equations(
         coords: &[[isize; 2]],
-        source: &Plane<u8>,
-        denoised: &Plane<u8>,
-        alt: Option<(&Plane<u8>, &Plane<u8>)>,
+        source: &Plane<u16>,
+        denoised: &Plane<u16>,
+        alt: Option<(&Plane<u16>, &Plane<u16>)>,
         (x_o, y_o): (usize, usize),
         win: &gram::Window,
         plane: &DiffPlane,
@@ -1752,7 +1757,7 @@ mod tests {
             usize::from(source.geometry().subsampling_y()) >> 1,
         );
         let stride = source.geometry().stride();
-        let origin = |p: &Plane<u8>| p.data()[p.geometry().data_origin()..].to_vec();
+        let origin = |p: &Plane<u16>| p.data()[p.geometry().data_origin()..].to_vec();
         let (so, dno) = (origin(source), origin(denoised));
         let offsets = coords
             .iter()
@@ -1808,25 +1813,25 @@ mod tests {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            ((seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 20.0
+            ((seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 80.0
         };
         let mut fill = |pw: usize, ph: usize, offset: f64| {
             let clean = (0..pw * ph)
-                .map(|i| 90.0 + (i % pw) as f64 * 0.3 + (i / pw) as f64 * 0.2)
+                .map(|i| 360.0 + (i % pw) as f64 * 1.2 + (i / pw) as f64 * 0.8)
                 .collect::<Vec<_>>();
             // A denoiser-style offset and slope on top of the grain.
             let noisy = clean
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    let drift = offset + 0.02 * (i % pw) as f64 - 0.03 * (i / pw) as f64;
-                    (c + drift + noise()).round().clamp(0.0, 255.0) as u8
+                    let drift = 4.0 * (offset + 0.02 * (i % pw) as f64 - 0.03 * (i / pw) as f64);
+                    (c + drift + noise()).round().clamp(0.0, 1023.0) as u16
                 })
                 .collect::<Vec<_>>();
-            let clean = clean.iter().map(|c| c.round() as u8).collect::<Vec<_>>();
+            let clean = clean.iter().map(|c| c.round() as u16).collect::<Vec<_>>();
             (noisy, clean)
         };
-        let mut src = FrameBuilder::new(w, h, ChromaSubsampling::Yuv420, 8)
+        let mut src = FrameBuilder::new(w, h, ChromaSubsampling::Yuv420, 10)
             .build()
             .expect("4:2:0 frame builds");
         let mut den = src.clone();
@@ -1834,7 +1839,7 @@ mod tests {
         let (us, ud) = fill(w / 2, h / 2, -1.5);
         src.y_plane.copy_from_slice(&ys).expect("luma fits");
         den.y_plane.copy_from_slice(&yd).expect("luma fits");
-        let cb = |f: &mut Frame<u8>, data: &[u8]| {
+        let cb = |f: &mut Frame<u16>, data: &[u16]| {
             f.u_plane
                 .as_mut()
                 .expect("4:2:0 has Cb")
@@ -1846,7 +1851,7 @@ mod tests {
 
         let coords = NoiseModel::new().coords;
         let lag = NOISE_MODEL_LAG;
-        let origin = |p: &Plane<u8>| p.data()[p.geometry().data_origin()..].to_vec();
+        let origin = |p: &Plane<u16>| p.data()[p.geometry().data_origin()..].to_vec();
         let (ys_o, yd_o) = (origin(&src.y_plane), origin(&den.y_plane));
         let mut values = Vec::new();
         for (bx, by) in [(1usize, 1usize), (2, 2), (4, 2)] {
