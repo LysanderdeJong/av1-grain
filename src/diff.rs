@@ -181,9 +181,10 @@ impl DiffGenerator {
             self.flat_block_finder
                 .run(&source.y_plane, &denoised.y_plane)
         });
-        let num_flat_blocks =
+        let num_flat_blocks = profile::time(MetricId::FlatBlockPersistence, || {
             self.persistence
-                .apply(&source.y_plane, &denoised.y_plane, &mut flat_blocks);
+                .apply(&source.y_plane, &denoised.y_plane, &mut flat_blocks)
+        });
         log::debug!("Num flat blocks: {num_flat_blocks}");
 
         let cur_timestamp = self.frame_count as u64 * 10_000_000u64 * *self.fps.denom() as u64

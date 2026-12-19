@@ -1276,12 +1276,103 @@ mod tests {
                 frame(&texture, &clean_c, &clean_c),
             )
         });
-        assert_eq!(est.frames_without_estimate, 24);
+        // The textured shot, plus the clip's first frame, which has no previous spectrum.
+        assert_eq!(est.frames_without_estimate, 25);
         assert_eq!(est.segments.len(), 2);
         assert!(!no_grain(&est.segments[0]));
         assert_eq!(
             est.segments[1].scaling_points_y,
             est.segments[0].scaling_points_y
         );
+    }
+
+    /// Flat 128 luma with white grain of std sqrt(8), plus a diagonal grating of amplitude 8
+    /// (period 6 px) over the left `coverage` of the frame that the denoiser removed. `moving`
+    /// shifts the grating 1 px per frame.
+    fn removed_texture(case: u64, coverage: f64, moving: bool) -> Estimate {
+        let clean_c = flat(CW * CH, 128);
+        let pairs: Vec<Pair> = (0..FRAMES)
+            .map(|i| {
+                let shift = if moving { i } else { 0 };
+                let noise = white(&mut rng_for(case, i, 0), W * H, 8f64.sqrt());
+                let textured: Vec<f64> = (0..W * H)
+                    .map(|p| {
+                        let (x, y) = (p % W, p / W);
+                        let t = if (x as f64) < coverage * W as f64 {
+                            8.0 * (std::f64::consts::TAU * (x + y + shift) as f64 / 6.0).sin()
+                        } else {
+                            0.0
+                        };
+                        t + noise[p]
+                    })
+                    .collect();
+                (
+                    frame(&quantize(&flat(W * H, 128), &textured), &clean_c, &clean_c),
+                    frame(&flat(W * H, 128), &clean_c, &clean_c),
+                )
+            })
+            .collect();
+        estimate(&pairs, &[])
+    }
+
+    /// K15: texture the denoiser removed from half the frame is not learned as grain (#435).
+    /// Before, the 128-level std came out at 5.0 instead of 2.83.
+    #[test]
+    fn k15_removed_texture_is_not_grain() {
+        for (case, moving) in [(15, true), (16, false)] {
+            let est = removed_texture(case, 0.5, moving);
+            let mut checks = Checks::default();
+            checks.exact("K15/16 segment count", est.segments.len(), 1);
+            checks.rel(
+                &format!("K15/16 std @128 (moving {moving})"),
+                grain_std_y(&est.segments[0], 128.0),
+                expected_std(8f64.sqrt()),
+                0.10,
+            );
+            checks.finish("K15/16");
+        }
+    }
+
+    /// K15: with the texture everywhere there is nothing to measure: no grain rather than the
+    /// texture (before: std 7.5).
+    #[test]
+    fn k15_texture_everywhere_gives_no_estimate() {
+        let est = removed_texture(17, 1.0, true);
+        assert_eq!(est.frames_without_estimate, FRAMES);
+        assert!(grain_std_y(&est.segments[0], 128.0) < 0.3);
+    }
+
+    /// K17: strongly anisotropic grain (horizontal AR(1) 0.8) is grain, not structure: every
+    /// frame after the first gives an estimate and the strength holds.
+    #[test]
+    fn k17_anisotropic_grain_still_qualifies() {
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let innov = 3.0 * (1.0f64 - 0.64).sqrt();
+        let pairs: Vec<Pair> = (0..FRAMES)
+            .map(|i| {
+                let noise = ar1_rows(&mut rng_for(18, i, 0), W, H, 0.8, innov);
+                (
+                    frame(&quantize(&clean_y, &noise), &clean_c, &clean_c),
+                    frame(&clean_y, &clean_c, &clean_c),
+                )
+            })
+            .collect();
+        let est = estimate(&pairs, &[]);
+        assert_eq!(
+            est.frames_without_estimate, 1,
+            "only the first frame lacks a previous one"
+        );
+        let mut checks = Checks::default();
+        let seg = &est.segments[0];
+        let (gain, corr_h, _) = ar_response(&emitted_luma_ar(seg));
+        checks.rel(
+            "K17 synthesised std @128",
+            grain_std_y(seg, 128.0) * gain,
+            expected_std(3.0),
+            0.10,
+        );
+        checks.near("K17 horizontal lag-1 correlation", corr_h, 0.8, 0.08);
+        checks.finish("K17");
     }
 }
