@@ -27,6 +27,9 @@ pub struct DiffGenerator {
     frame_count: usize,
     prev_timestamp: u64,
     segment_frames: usize,
+    /// Every frame of the current segment had identical source and denoised samples: measured
+    /// absence of grain, not a missing estimate.
+    segment_clean: bool,
     flat_block_finder: FlatBlockFinder,
     noise_model: NoiseModel,
     grain_table: Vec<GrainTableSegment>,
@@ -48,6 +51,7 @@ impl DiffGenerator {
             grain_table: Vec::new(),
             prev_timestamp: 0,
             segment_frames: 0,
+            segment_clean: true,
             source_bit_depth,
             denoised_bit_depth,
             boundaries: Vec::new(),
@@ -125,10 +129,22 @@ impl DiffGenerator {
         grain_table
     }
 
-    /// Close the current segment at `end`. A segment whose frames gave no estimate repeats
-    /// the previous segment's grain instead of writing none.
+    /// Close the current segment at `end`.
+    /// - Source and denoised identical in every frame: no grain (measured absence).
+    /// - No estimate otherwise (e.g. too textured for flat blocks): repeat the previous
+    ///   segment's grain instead of writing none.
     fn push_segment(&mut self, end: u64) {
         let segment = match self.grain_table.last() {
+            _ if self.segment_clean => {
+                let mut segment = self
+                    .noise_model
+                    .get_grain_parameters(self.prev_timestamp, end);
+                segment.scaling_points_y.clear();
+                segment.scaling_points_cb.clear();
+                segment.scaling_points_cr.clear();
+                segment.chroma_scaling_from_luma = false;
+                segment
+            }
             Some(prev) if !self.noise_model.has_estimate() => GrainTableSegment {
                 random_seed: 0,
                 start_time: self.prev_timestamp,
@@ -148,6 +164,7 @@ impl DiffGenerator {
             verify_dimensions_match(source, denoised)
         })?;
 
+        let identical = identical_samples(source, denoised);
         let (flat_blocks, num_flat_blocks) = profile::time(MetricId::FlatBlockFinder, || {
             self.flat_block_finder
                 .run(&source.y_plane, &denoised.y_plane)
@@ -165,6 +182,7 @@ impl DiffGenerator {
             self.noise_model.reset();
             self.prev_timestamp = cur_timestamp;
             self.segment_frames = 0;
+            self.segment_clean = true;
         }
 
         log::debug!("Updating noise model");
@@ -185,6 +203,7 @@ impl DiffGenerator {
                 profile::time(MetricId::SaveLatest, || self.noise_model.save_latest());
                 self.prev_timestamp = cur_timestamp;
                 self.segment_frames = 0;
+                self.segment_clean = true;
             }
             NoiseStatus::Error(err) => {
                 log::debug!("No noise estimate for frame {}: {err:#}", self.frame_count);
@@ -193,6 +212,7 @@ impl DiffGenerator {
             NoiseStatus::Ok => {}
         }
         self.segment_frames += 1;
+        self.segment_clean &= identical;
         log::debug!("Noise model updated for frame {}", self.frame_count);
         self.frame_count += 1;
 
@@ -247,4 +267,13 @@ fn verify_dimensions_match(source: &Frame<u16>, denoised: &Frame<u16>) -> Result
     );
 
     Ok(())
+}
+
+/// Source and denoised have the same visible samples in every plane.
+fn identical_samples(source: &Frame<u16>, denoised: &Frame<u16>) -> bool {
+    (0..3).all(|p| match (source.plane(p), denoised.plane(p)) {
+        (Some(a), Some(b)) => a.rows().eq(b.rows()),
+        (None, None) => true,
+        _ => false,
+    })
 }
