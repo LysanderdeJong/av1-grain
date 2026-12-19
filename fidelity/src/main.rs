@@ -8,12 +8,16 @@
 //! - `clean.y4m`: the picture without grain (texture the denoiser removed counts as picture),
 //! - `source.y4m`: clean + grain; the true grain is `source - clean`,
 //! - `fork.tbl`, `upstream.tbl`: the estimated tables,
-//! - `meta.json`: `expect` ("grain" | "none"), `note`, `fork` (`frames`,
-//!   `frames_without_estimate`, `identical_frames` (source == denoised), `segments`) and `upstream` (`segments`; upstream has no
-//!   frame counter).
+//! - `meta.json`: `expect` ("grain" | "none"), `note`, `nominal_chroma_ratio` (shot A's nominal
+//!   chroma std / luma std, `null` when luma is silent), `shot_starts` (first frame of each shot),
+//!   `fork` {`frames`, `frames_without_estimate`, `identical_frames` (source == denoised),
+//!   `segments`, `per_segment` (`frames`, `frames_without_estimate`, `identical_frames` of each
+//!   segment, split at the shot starts)} and `upstream` {`segments`} (upstream has no frame
+//!   counter).
 //!
 //! The estimators get `source` and `denoised`. `denoised` is `clean`, except in the texture
-//! cases, where the denoiser also removed the texture.
+//! cases, where the denoiser also removed the texture. Two-shot cases give the fork estimator
+//! their shot starts (`set_boundaries`); upstream v0.5.0 has no such method.
 
 use std::{fs, io::Write, path::Path};
 
@@ -27,6 +31,7 @@ const W: usize = 512;
 const H: usize = 256;
 const CW: usize = W / 2;
 const CH: usize = H / 2;
+/// Frames per shot.
 const FRAMES: usize = 24;
 const STRIP_LEVELS: [u8; 8] = [32, 56, 80, 104, 128, 152, 176, 200];
 
@@ -90,15 +95,40 @@ struct Texture {
     moving: bool,
 }
 
-struct Case {
-    name: &'static str,
-    note: &'static str,
+/// One shot: the picture, the grain on it and the texture the denoiser removes.
+#[derive(Clone, Copy)]
+struct Shot {
     picture: Picture,
     luma: Grain,
     chroma: Grain,
     texture: Option<Texture>,
     /// The same noise field in every frame (the seed ignores the frame index).
     frozen: bool,
+    /// The chroma std is bisected (`calibrated_chroma`) so the 8-bit chroma grain has the
+    /// nominal chroma/luma std ratio of the 8-bit luma grain. `chroma` stays the nominal std.
+    calibrated: bool,
+}
+
+impl Shot {
+    fn plain(picture: Picture, luma: Grain, chroma: Grain) -> Self {
+        Self {
+            picture,
+            luma,
+            chroma,
+            texture: None,
+            frozen: false,
+            calibrated: false,
+        }
+    }
+}
+
+struct Case {
+    name: &'static str,
+    note: &'static str,
+    /// Shot A, from frame 0.
+    shot: Shot,
+    /// Shot B: its first frame and content. Each shot is `FRAMES` frames long.
+    second: Option<(usize, Shot)>,
 }
 
 fn cases() -> Vec<Case> {
@@ -113,122 +143,104 @@ fn cases() -> Vec<Case> {
     let mut precise = [0.0; 24];
     precise[LEFT] = 0.2;
     let precise: &'static [f64; 24] = Box::leak(Box::new(precise));
+    let texture_shot = |coverage: f64, moving: bool| Shot {
+        texture: Some(Texture { coverage, moving }),
+        ..Shot::plain(Picture::Flat(128), Grain::White(8f64.sqrt()), Grain::None)
+    };
     let texture = |name, note, coverage, moving| Case {
         name,
         note,
-        picture: Picture::Flat(128),
-        luma: Grain::White(8f64.sqrt()),
-        chroma: Grain::None,
-        texture: Some(Texture { coverage, moving }),
-        frozen: false,
+        shot: texture_shot(coverage, moving),
+        second: None,
     };
-    // Chroma-threshold sweep: white luma std 3, white chroma std 3 * pct / 100.
+    // Chroma-threshold sweep: white luma std 3, nominal white chroma std 3 * pct / 100, with the
+    // chroma std calibrated so the 8-bit chroma grain std is pct% of the 8-bit luma grain std.
     let sweep = |name, note, pct: f64| Case {
         name,
         note,
-        picture: Picture::Strips,
-        luma: Grain::White(3.0),
-        chroma: Grain::White(3.0 * pct / 100.0),
-        texture: None,
-        frozen: false,
+        shot: Shot {
+            chroma: Grain::White(3.0 * pct / 100.0),
+            calibrated: true,
+            ..Shot::plain(Picture::Strips, Grain::White(3.0), Grain::None)
+        },
+        second: None,
     };
     vec![
         Case {
             name: "k1_white",
             note: "white luma grain, std 3",
-            picture: Picture::Strips,
-            luma: Grain::White(3.0),
-            chroma: Grain::None,
-            texture: None,
-            frozen: false,
+            shot: Shot::plain(Picture::Strips, Grain::White(3.0), Grain::None),
+            second: None,
         },
         Case {
             name: "k11_coarse",
             note: "coarse mixed-sign AR (Dune fit), std 4",
-            picture: Picture::Strips,
-            luma: Grain::Ar(&COARSE, 4.0),
-            chroma: Grain::None,
-            texture: None,
-            frozen: false,
+            shot: Shot::plain(Picture::Strips, Grain::Ar(&COARSE, 4.0), Grain::None),
+            second: None,
         },
         Case {
             name: "k13_silent_chroma",
             note: "precision-sensitive luma filter (single left tap 0.2), std 4; chroma untouched",
-            picture: Picture::Strips,
-            luma: Grain::Ar(precise, 4.0),
-            chroma: Grain::None,
-            texture: None,
-            frozen: false,
+            shot: Shot::plain(Picture::Strips, Grain::Ar(precise, 4.0), Grain::None),
+            second: None,
         },
         Case {
             name: "k13_active_chroma",
             note: "K13 luma filter with white chroma std 1.0 (chroma active, despite the name): luma precision with active vs silent chroma",
-            picture: Picture::Strips,
-            luma: Grain::Ar(precise, 4.0),
-            chroma: Grain::White(1.0),
-            texture: None,
-            frozen: false,
+            shot: Shot::plain(Picture::Strips, Grain::Ar(precise, 4.0), Grain::White(1.0)),
+            second: None,
         },
         Case {
             name: "k17_anisotropic",
             note: "horizontal AR(1) 0.8, std 4: genuine anisotropic grain must qualify",
-            picture: Picture::Strips,
-            luma: Grain::Ar(aniso, 4.0),
-            chroma: Grain::None,
-            texture: None,
-            frozen: false,
+            shot: Shot::plain(Picture::Strips, Grain::Ar(aniso, 4.0), Grain::None),
+            second: None,
         },
         Case {
             name: "k18_near_limit",
             note: "separable AR 0.75 x 0.75 (gain 2.29), std 4: near the stability limits",
-            picture: Picture::Strips,
-            luma: Grain::Ar(sep, 4.0),
-            chroma: Grain::None,
-            texture: None,
-            frozen: false,
+            shot: Shot::plain(Picture::Strips, Grain::Ar(sep, 4.0), Grain::None),
+            second: None,
         },
         sweep(
             "k19_chroma_10",
-            "white luma std 3, white chroma std 0.30 (10% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            "white luma std 3, chroma calibrated to 10% of the 8-bit luma std (nominal chroma std 0.30); documents the estimator's 15%-of-luma chroma floor, does not require it",
             10.0,
         ),
         sweep(
             "k19_chroma_14",
-            "white luma std 3, white chroma std 0.42 (14% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            "white luma std 3, chroma calibrated to 14% of the 8-bit luma std (nominal chroma std 0.42); documents the estimator's 15%-of-luma chroma floor, does not require it",
             14.0,
         ),
         sweep(
             "k19_chroma_15",
-            "white luma std 3, white chroma std 0.45 (15% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            "white luma std 3, chroma calibrated to 15% of the 8-bit luma std (nominal chroma std 0.45); documents the estimator's 15%-of-luma chroma floor, does not require it",
             15.0,
         ),
         sweep(
             "k19_chroma_16",
-            "white luma std 3, white chroma std 0.48 (16% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            "white luma std 3, chroma calibrated to 16% of the 8-bit luma std (nominal chroma std 0.48); documents the estimator's 15%-of-luma chroma floor, does not require it",
             16.0,
         ),
         sweep(
             "k19_chroma_20",
-            "white luma std 3, white chroma std 0.60 (20% of luma); documents the estimator's 15%-of-luma chroma floor, does not require it",
+            "white luma std 3, chroma calibrated to 20% of the 8-bit luma std (nominal chroma std 0.60); documents the estimator's 15%-of-luma chroma floor, does not require it",
             20.0,
         ),
         Case {
             name: "k20_clean",
             note: "source == denoised",
-            picture: Picture::Strips,
-            luma: Grain::None,
-            chroma: Grain::None,
-            texture: None,
-            frozen: false,
+            shot: Shot::plain(Picture::Strips, Grain::None, Grain::None),
+            second: None,
         },
         Case {
             name: "k21_frozen_grain",
             note: "white luma std 3, the SAME noise field every frame (negative control: truth temporal lag-1 correlation ~1)",
-            picture: Picture::Strips,
-            luma: Grain::White(3.0),
-            chroma: Grain::None,
-            texture: None,
-            frozen: true,
+            shot: Shot {
+                frozen: true,
+                ..Shot::plain(Picture::Strips, Grain::White(3.0), Grain::None)
+            },
+            second: None,
         },
         texture("k15_texture_000", "white std 2.83, no texture", 0.0, true),
         texture(
@@ -255,6 +267,21 @@ fn cases() -> Vec<Case> {
             0.5,
             false,
         ),
+        Case {
+            name: "k22_texture_after_grain",
+            note: "shot A white std 3 (strips); shot B is the k15_texture_1000 content, which gets no estimate of its own, so its segment should inherit shot A's grain",
+            shot: Shot::plain(Picture::Strips, Grain::White(3.0), Grain::None),
+            second: Some((FRAMES, texture_shot(1.0, true))),
+        },
+        Case {
+            name: "k23_clean_after_grain",
+            note: "shot A white std 3 (strips); shot B source == denoised, so its segment should be measured absence",
+            shot: Shot::plain(Picture::Strips, Grain::White(3.0), Grain::None),
+            second: Some((
+                FRAMES,
+                Shot::plain(Picture::Strips, Grain::None, Grain::None),
+            )),
+        },
     ]
 }
 
@@ -328,6 +355,76 @@ fn grain(g: Grain, rng: &mut Rng, w: usize, h: usize) -> Vec<f64> {
     }
 }
 
+/// Noise generator for one plane of one frame.
+fn noise_rng(frame_seed: u64, plane: u64) -> Rng {
+    Rng::new(frame_seed << 8 ^ plane ^ 0x437 << 40)
+}
+
+/// Nominal output std of a grain (0 when silent).
+fn nominal_std(g: Grain) -> f64 {
+    match g {
+        Grain::None => 0.0,
+        Grain::White(std) | Grain::Ar(_, std) => std,
+    }
+}
+
+/// Nominal chroma/luma std ratio of a shot, `None` when its luma is silent.
+fn nominal_ratio(shot: Shot) -> Option<f64> {
+    (nominal_std(shot.luma) > 0.0).then(|| nominal_std(shot.chroma) / nominal_std(shot.luma))
+}
+
+/// Std of the 8-bit grain `to_u8(base + g) - to_u8(base)`, pooled over the `FRAMES` frames of an
+/// unfrozen shot, with `g` drawn as `run` draws it for each of `planes`. score.py measures the
+/// same quantity on the written clips.
+fn measured_std(base: &[f64], (w, h): (usize, usize), g: Grain, planes: &[u64]) -> f64 {
+    let clean = to_u8(base);
+    let (mut n, mut sum, mut sum_sq) = (0.0, 0.0, 0.0);
+    for frame in 0..FRAMES {
+        for &plane in planes {
+            let noise = grain(g, &mut noise_rng(frame as u64, plane), w, h);
+            let noisy = to_u8(&add(base, &noise));
+            for (&x, &c) in noisy.iter().zip(&clean) {
+                let d = f64::from(x) - f64::from(c);
+                n += 1.0;
+                sum += d;
+                sum_sq += d * d;
+            }
+        }
+    }
+    let mean = sum / n;
+    (sum_sq / n - mean * mean).sqrt()
+}
+
+/// The white chroma grain whose 8-bit std is the nominal chroma/luma ratio times the 8-bit luma
+/// std. The 8-bit std grows with the input std, so a bisection on the input std finds it.
+fn calibrated_chroma(shot: Shot) -> Grain {
+    let luma = measured_std(&picture(shot.picture), (W, H), shot.luma, &[0]);
+    let target = nominal_std(shot.chroma) / nominal_std(shot.luma) * luma;
+    let flat = vec![128.0; CW * CH];
+    let (mut lo, mut hi) = (0.0, target + 1.0);
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if measured_std(&flat, (CW, CH), Grain::White(mid), &[1, 2]) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Grain::White(0.5 * (lo + hi))
+}
+
+/// The shot with its chroma resolved: a calibrated shot gets the bisected chroma std.
+fn resolve(shot: Shot) -> Shot {
+    if shot.calibrated {
+        Shot {
+            chroma: calibrated_chroma(shot),
+            ..shot
+        }
+    } else {
+        shot
+    }
+}
+
 fn to_u8(v: &[f64]) -> Vec<u8> {
     v.iter()
         .map(|x| x.round().clamp(0.0, 255.0) as u8)
@@ -375,25 +472,41 @@ impl Y4m {
 
 fn run(case: &Case, dir: &Path) {
     fs::create_dir_all(dir).expect("case dir");
-    let base = picture(case.picture);
+    // Shot k starts at `starts[k]` and lasts `FRAMES` frames.
+    let (starts, shots): (Vec<usize>, Vec<Shot>) = std::iter::once((0, case.shot))
+        .chain(case.second)
+        .map(|(start, shot)| (start, resolve(shot)))
+        .unzip();
+    let frames = *starts.last().expect("shot A") + FRAMES;
+    let bases: Vec<Vec<f64>> = shots.iter().map(|s| picture(s.picture)).collect();
     let flat_c = vec![128.0; CW * CH];
     let mut clean_y4m = Y4m::create(&dir.join("clean.y4m"));
     let mut source_y4m = Y4m::create(&dir.join("source.y4m"));
     let fps = Rational64::new(24, 1);
     let mut fork = av1_grain::DiffGenerator::new(fps, 8, 8);
     let mut upstream = av1_grain_upstream::DiffGenerator::new(fps, 8, 8);
-    let mut identical_frames = 0;
-    for i in 0..FRAMES {
-        // A frozen case draws every frame's noise from the seed of frame 0.
-        let frame_seed = if case.frozen { 0 } else { i as u64 };
-        let seed = |plane: u64| Rng::new(frame_seed << 8 ^ plane ^ 0x437 << 40);
-        let tex = case
+    if case.second.is_some() {
+        fork.set_boundaries(starts.clone());
+    }
+    let mut identical_frames: usize = 0;
+    // (frames_without_estimate, identical_frames) at each segment start, then at the end.
+    let mut at_start: Vec<(usize, usize)> = Vec::new();
+    for i in 0..frames {
+        if starts.contains(&i) {
+            at_start.push((fork.frames_without_estimate(), identical_frames));
+        }
+        let k = starts.partition_point(|&s| s <= i) - 1;
+        let (shot, base) = (shots[k], &bases[k]);
+        // A frozen shot draws every frame's noise from the seed of frame 0.
+        let frame_seed = if shot.frozen { 0 } else { i as u64 };
+        let seed = |plane: u64| noise_rng(frame_seed, plane);
+        let tex = shot
             .texture
             .map_or_else(|| vec![0.0; W * H], |t| texture(t, i));
-        let picture_y = add(&base, &tex);
-        let source_y = add(&picture_y, &grain(case.luma, &mut seed(0), W, H));
-        let source_c = [1, 2].map(|p| add(&flat_c, &grain(case.chroma, &mut seed(p), CW, CH)));
-        let (clean_y, denoised_y, clean_c) = (to_u8(&picture_y), to_u8(&base), to_u8(&flat_c));
+        let picture_y = add(base, &tex);
+        let source_y = add(&picture_y, &grain(shot.luma, &mut seed(0), W, H));
+        let source_c = [1, 2].map(|p| add(&flat_c, &grain(shot.chroma, &mut seed(p), CW, CH)));
+        let (clean_y, denoised_y, clean_c) = (to_u8(&picture_y), to_u8(base), to_u8(&flat_c));
         let (source_y, source_c) = (to_u8(&source_y), source_c.map(|c| to_u8(&c)));
         clean_y4m.frame([&clean_y, &clean_c, &clean_c]);
         source_y4m.frame([&source_y, &source_c[0], &source_c[1]]);
@@ -405,28 +518,50 @@ fn run(case: &Case, dir: &Path) {
         fork.diff_frame(&src, &den).expect("fork diff");
         upstream.diff_frame(&src, &den).expect("upstream diff");
     }
-    // `finish` consumes the generator, so the counter is read first.
-    let fork_without_estimate = fork.frames_without_estimate();
+    // `finish` consumes the generator, so the counters are read first.
+    let end = (fork.frames_without_estimate(), identical_frames);
+    at_start.push(end);
     let fork_table = fork.finish();
     let upstream_table = upstream.finish();
     av1_grain::write_grain_table(dir.join("fork.tbl"), &fork_table).expect("fork table");
     av1_grain_upstream::write_grain_table(dir.join("upstream.tbl"), &upstream_table)
         .expect("upstream table");
-    let expect = if matches!((case.luma, case.chroma), (Grain::None, Grain::None)) {
+    let expect = if shots
+        .iter()
+        .all(|s| matches!((s.luma, s.chroma), (Grain::None, Grain::None)))
+    {
         "none"
     } else {
         "grain"
     };
+    let per_segment: Vec<String> = (0..starts.len())
+        .map(|k| {
+            let end_frame = starts.get(k + 1).copied().unwrap_or(frames);
+            let ((f0, i0), (f1, i1)) = (at_start[k], at_start[k + 1]);
+            format!(
+                "{{\"frames\": {}, \"frames_without_estimate\": {}, \"identical_frames\": {}}}",
+                end_frame - starts[k],
+                f1 - f0,
+                i1 - i0
+            )
+        })
+        .collect();
+    let nominal =
+        nominal_ratio(case.shot).map_or_else(|| "null".to_string(), |r| format!("{r:.6}"));
+    let starts_json: Vec<String> = starts.iter().map(usize::to_string).collect();
     let fork_json = format!(
-        "{{\"frames\": {FRAMES}, \"frames_without_estimate\": {fork_without_estimate}, \"identical_frames\": {identical_frames}, \"segments\": {}}}",
-        fork_table.len()
+        "{{\"frames\": {frames}, \"frames_without_estimate\": {}, \"identical_frames\": {identical_frames}, \"segments\": {}, \"per_segment\": [{}]}}",
+        end.0,
+        fork_table.len(),
+        per_segment.join(", ")
     );
     let upstream_json = format!("{{\"segments\": {}}}", upstream_table.len());
     fs::write(
         dir.join("meta.json"),
         format!(
-            "{{\"expect\": \"{expect}\", \"note\": \"{}\", \"fork\": {fork_json}, \"upstream\": {upstream_json}}}\n",
-            case.note
+            "{{\"expect\": \"{expect}\", \"note\": \"{}\", \"nominal_chroma_ratio\": {nominal}, \"shot_starts\": [{}], \"fork\": {fork_json}, \"upstream\": {upstream_json}}}\n",
+            case.note,
+            starts_json.join(", ")
         ),
     )
     .expect("meta");
