@@ -5,13 +5,13 @@
 //! of shifted difference rows plus a closed-form correction per block. The integer part
 //! vectorises; the old per-pixel f64 outer product did not.
 
-use super::util::DiffPlane;
+use super::{INV_Q, util::DiffPlane};
 use crate::util::{get_dbg, get_dbg_mut};
 
 /// The co-located luma plane, for the extra chroma input.
 pub(super) struct Alt<'a> {
-    pub source: &'a [u8],
-    pub denoised: &'a [u8],
+    pub source: &'a [u16],
+    pub denoised: &'a [u16],
     pub stride: usize,
     /// log2 chroma subsampling (x, y).
     pub dec: (usize, usize),
@@ -29,7 +29,10 @@ pub(super) struct Window {
 /// One AR input: `scale * values - (alpha + beta * u + gamma * v)` at block-local `(u, v)`.
 struct Input {
     start: usize,
+    /// From fixed-point sample units to 8-bit codes.
     scale: f64,
+    /// Values may exceed one 10-bit difference, so dot products need i64.
+    wide: bool,
     alpha: f64,
     beta: f64,
     gamma: f64,
@@ -39,8 +42,8 @@ struct Input {
 /// `(observations, residual_energy)`. `source` and `denoised` start at the plane's data origin.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn block_equations(
-    source: &[u8],
-    denoised: &[u8],
+    source: &[u16],
+    denoised: &[u16],
     stride: usize,
     (x_o, y_o): (usize, usize),
     win: &Window,
@@ -57,7 +60,9 @@ pub(super) fn block_equations(
     }
     let (w, h) = (win.x1 - win.x0, win.y1 - win.y0);
     let len = w * h;
-    // Keeps every integer dot product, at most 1020^2 per pixel, inside i32.
+    // Samples are 10-bit (8-bit codes x 4), so a tap difference is at most 1023 and a dot
+    // product of two, at most 1023^2 per pixel, stays inside i32. The chroma luma term sums up
+    // to four differences and takes the i64 path.
     debug_assert!(len <= 1024);
     // Every difference the taps reach, computed once: the window grown by the tap offsets.
     let taps = || coords.iter().chain(std::iter::once(&[0, 0]));
@@ -76,7 +81,11 @@ pub(super) fn block_equations(
             get_dbg(source, row..row + grown_w),
             get_dbg(denoised, row..row + grown_w),
         );
-        values.extend(s.iter().zip(d).map(|(&s, &d)| i16::from(s) - i16::from(d)));
+        values.extend(
+            s.iter()
+                .zip(d)
+                .map(|(&s, &d)| s.cast_signed() - d.cast_signed()),
+        );
     }
 
     // Inputs: the AR taps, the luma term for chroma, then the target pixel last.
@@ -92,7 +101,8 @@ pub(super) fn block_equations(
         }
         inputs.push(Input {
             start,
-            scale: 1f64,
+            scale: INV_Q,
+            wide: false,
             alpha: plane.at((x_o as isize + dx) as f64, (y_o as isize + dy) as f64),
             beta: plane.step(1, 0),
             gamma: plane.step(0, 1),
@@ -115,7 +125,7 @@ pub(super) fn block_equations(
         .iter()
         .map(|input| {
             let vals = get_dbg(values, input.start..input.start + len);
-            [ones, us, vs].map(|weight| f64::from(dot(vals, weight)) * input.scale)
+            [ones, us, vs].map(|weight| dot_any(vals, weight, input.wide) as f64 * input.scale)
         })
         .collect::<Vec<_>>();
 
@@ -132,9 +142,10 @@ pub(super) fn block_equations(
 
     let product = |i: usize, j: usize| {
         let (p, q) = (get_dbg(&inputs, i), get_dbg(&inputs, j));
-        let dot = dot(
+        let dot = dot_any(
             get_dbg(values, p.start..p.start + len),
             get_dbg(values, q.start..q.start + len),
+            p.wide || q.wide,
         );
         let [ps, psu, psv] = *get_dbg(&moments, i);
         let [qs, qsu, qsv] = *get_dbg(&moments, j);
@@ -144,7 +155,7 @@ pub(super) fn block_equations(
             + p.beta * q.beta * suu
             + (p.beta * q.gamma + p.gamma * q.beta) * suv
             + p.gamma * q.gamma * svv;
-        f64::from(dot) * p.scale * q.scale
+        dot as f64 * p.scale * q.scale
             - (q.alpha * ps + q.beta * psu + q.gamma * psv)
             - (p.alpha * qs + p.beta * qsu + p.gamma * qsv)
             + plane_plane
@@ -174,7 +185,7 @@ fn alt_input(alt: &Alt, (x_o, y_o): (usize, usize), win: &Window, values: &mut V
             let pixels = source.chunks_exact(sx).zip(denoised.chunks_exact(sx));
             for (sum, (s, d)) in get_dbg_mut(values, row_start..).iter_mut().zip(pixels) {
                 for (&s, &d) in s.iter().zip(d) {
-                    *sum += i16::from(s) - i16::from(d);
+                    *sum += s.cast_signed() - d.cast_signed();
                 }
             }
         }
@@ -182,12 +193,25 @@ fn alt_input(alt: &Alt, (x_o, y_o): (usize, usize), win: &Window, values: &mut V
     let (half_x, half_y) = (0.5f64 * alt.dec.0 as f64, 0.5f64 * alt.dec.1 as f64);
     Input {
         start,
-        scale: 1f64 / (sx * sy) as f64,
+        scale: INV_Q / (sx * sy) as f64,
+        wide: true,
         alpha: alt
             .plane
             .at((x_o * sx) as f64 + half_x, (y_o * sy) as f64 + half_y),
         beta: alt.plane.step(sx as isize, 0),
         gamma: alt.plane.step(0, sy as isize),
+    }
+}
+
+/// Integer dot product: the i32 SIMD path when the caller's bound allows it, else i64.
+fn dot_any(a: &[i16], b: &[i16], wide: bool) -> i64 {
+    if wide {
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| i64::from(x) * i64::from(y))
+            .sum()
+    } else {
+        i64::from(dot(a, b))
     }
 }
 

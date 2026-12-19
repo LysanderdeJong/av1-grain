@@ -366,6 +366,45 @@ fn estimate(pairs: &[Pair], boundaries: &[usize]) -> Estimate {
     }
 }
 
+/// A 10-bit frame: 8-bit clean planes scaled by 4 plus `y_noise` (in 10-bit codes) on luma,
+/// rounded to 10-bit integers.
+fn frame10(clean_y: &[u8], y_noise: Option<&[f64]>, clean_c: &[u8]) -> Frame<u16> {
+    let mut f: Frame<u16> = FrameBuilder::new(W, H, ChromaSubsampling::Yuv420, 10)
+        .build()
+        .expect("512x256 4:2:0 10-bit frame builds");
+    let y: Vec<u16> = clean_y
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let n = y_noise.map_or(0.0, |n| n[i]);
+            (4.0 * f64::from(c) + n).round().clamp(0.0, 1023.0) as u16
+        })
+        .collect();
+    let c: Vec<u16> = clean_c.iter().map(|&v| 4 * u16::from(v)).collect();
+    f.y_plane.copy_from_slice(&y).expect("luma length is W*H");
+    for plane in [f.u_plane.as_mut(), f.v_plane.as_mut()] {
+        plane
+            .expect("4:2:0 has chroma")
+            .copy_from_slice(&c)
+            .expect("chroma length is CW*CH");
+    }
+    f
+}
+
+fn estimate10(pairs: &[(Frame<u16>, Frame<u16>)]) -> Estimate {
+    let mut generator = DiffGenerator::new(Rational64::new(24, 1), 10, 10);
+    for (src, den) in pairs {
+        generator
+            .diff_frame(src, den)
+            .expect("10-bit frames of equal size");
+    }
+    let frames_without_estimate = generator.frames_without_estimate();
+    Estimate {
+        segments: generator.finish(),
+        frames_without_estimate,
+    }
+}
+
 fn first_segment(est: &Estimate) -> &GrainTableSegment {
     est.segments
         .first()
@@ -995,5 +1034,48 @@ mod tests {
             );
         }
         checks.finish("K9");
+    }
+
+    /// K10: faint correlated grain in a 10-bit source, below one 8-bit code (std 0.6 codes,
+    /// horizontal AR(1) 0.6). Rounding both planes to 8 bits first would add 1/12 code^2 of
+    /// white noise: std +11% and the lag-1 correlation pulled to about 0.49 (#428).
+    #[test]
+    fn k10_faint_ten_bit_grain_is_measured_at_ten_bits() {
+        const STD: f64 = 0.6; // 8-bit codes
+        const COEF: f64 = 0.6;
+        let innov = 4.0 * STD * (1.0 - COEF * COEF).sqrt(); // 10-bit codes
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let pairs: Vec<(Frame<u16>, Frame<u16>)> = (0..FRAMES)
+            .map(|i| {
+                let noise = ar1_rows(&mut rng_for(10, i, 0), W, H, COEF, innov);
+                (
+                    frame10(&clean_y, Some(&noise), &clean_c),
+                    frame10(&clean_y, None, &clean_c),
+                )
+            })
+            .collect();
+        let est = estimate10(&pairs);
+        let seg = first_segment(&est);
+        let (gain, corr_h, _) = ar_response(&emitted_luma_ar(seg));
+        // Rounding the noisy 10-bit frame adds 1/12 of a 10-bit code^2.
+        let expected = (STD * STD + QUANT_VAR / 16.0).sqrt();
+        println!(
+            "K10 left AR {:.3}, lag-1 corr {corr_h:.3}, synthesised std @104 {:.3} (expect {expected:.3})",
+            ar_luma(seg, 23),
+            grain_std_y(seg, 104.0) * gain
+        );
+        let mut checks = Checks::default();
+        checks.near("K10 left AR coefficient", ar_luma(seg, 23), COEF, 0.05);
+        checks.near("K10 lag-1 correlation", corr_h, COEF, 0.05);
+        for level in [56.0, 104.0, 152.0] {
+            checks.rel(
+                &format!("K10 synthesised luma std @{level}"),
+                grain_std_y(seg, level) * gain,
+                expected,
+                0.06,
+            );
+        }
+        checks.finish("K10");
     }
 }

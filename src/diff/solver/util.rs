@@ -3,7 +3,7 @@ use std::ptr;
 use arrayvec::ArrayVec;
 use v_frame::plane::Plane;
 
-use super::gram::dot;
+use super::{INV_Q, gram::dot};
 
 use crate::{
     diff::BLOCK_SIZE,
@@ -155,8 +155,8 @@ pub(super) fn normalized_cross_correlation(a: &[f64], b: &[f64], n: usize) -> f6
 pub(super) fn extract_ar_row(
     coord_offsets: &[isize],
     num_coords: usize,
-    source_origin: &[u8],
-    denoised_origin: &[u8],
+    source_origin: &[u16],
+    denoised_origin: &[u16],
     base_index: usize,
     buffer: &mut [f64],
 ) -> f64 {
@@ -167,12 +167,14 @@ pub(super) fn extract_ar_row(
         let index = base_index as isize + *get_dbg(coord_offsets, i);
         debug_assert!(index >= 0);
         let index = index as usize;
-        *get_dbg_mut(buffer, i) =
-            f64::from(*get_dbg(source_origin, index)) - f64::from(*get_dbg(denoised_origin, index));
+        *get_dbg_mut(buffer, i) = (f64::from(*get_dbg(source_origin, index))
+            - f64::from(*get_dbg(denoised_origin, index)))
+            * INV_Q;
     }
 
-    f64::from(*get_dbg(source_origin, base_index))
-        - f64::from(*get_dbg(denoised_origin, base_index))
+    (f64::from(*get_dbg(source_origin, base_index))
+        - f64::from(*get_dbg(denoised_origin, base_index)))
+        * INV_Q
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,12 +183,12 @@ pub(super) fn extract_ar_row(
 pub(super) fn extract_ar_row_with_alt(
     coord_offsets: &[isize],
     num_coords: usize,
-    source_origin: &[u8],
-    denoised_origin: &[u8],
+    source_origin: &[u16],
+    denoised_origin: &[u16],
     base_index: usize,
     dec: (usize, usize),
-    alt_source_origin: &[u8],
-    alt_denoised_origin: &[u8],
+    alt_source_origin: &[u16],
+    alt_denoised_origin: &[u16],
     alt_stride: usize,
     x: usize,
     y: usize,
@@ -215,14 +217,14 @@ pub(super) fn extract_ar_row_with_alt(
         }
     }
     *get_dbg_mut(buffer, num_coords) =
-        (source_sum as f64 - denoised_sum as f64) / num_samples as f64;
+        (source_sum as f64 - denoised_sum as f64) * INV_Q / num_samples as f64;
 
     val
 }
 
 #[must_use]
 pub(super) fn get_block_mean(
-    source: &Plane<u8>,
+    source: &Plane<u16>,
     frame_dims: (usize, usize),
     x_o: usize,
     y_o: usize,
@@ -241,7 +243,7 @@ pub(super) fn get_block_mean(
         }
     }
 
-    block_sum as f64 / (max_w * max_h) as f64
+    block_sum as f64 * INV_Q / (max_w * max_h) as f64
 }
 
 /// Least-squares plane through `source - denoised` over a block: the brightness offset and
@@ -260,8 +262,8 @@ pub(super) struct DiffPlane {
 impl DiffPlane {
     #[must_use]
     pub fn fit(
-        source: &Plane<u8>,
-        denoised: &Plane<u8>,
+        source: &Plane<u16>,
+        denoised: &Plane<u16>,
         frame_dims: (usize, usize),
         x_o: usize,
         y_o: usize,
@@ -295,7 +297,7 @@ impl DiffPlane {
             for (diff, (source, denoised)) in
                 diffs.iter_mut().zip(source_row.iter().zip(denoised_row))
             {
-                *diff = i16::from(*source) - i16::from(*denoised);
+                *diff = source.cast_signed() - denoised.cast_signed();
             }
             let row_sum = i64::from(dot(diffs, ones));
             sum += row_sum;
@@ -307,7 +309,12 @@ impl DiffPlane {
                 .map(|i| f64::from(doubled(i, len)).powi(2))
                 .sum::<f64>()
         };
-        let (sum, sum_u, sum_v) = (sum as f64, sum_u2 as f64 / 2f64, sum_v2 as f64 / 2f64);
+        // In 8-bit codes; scaling by a power of two keeps 8-bit input bit-identical.
+        let (sum, sum_u, sum_v) = (
+            sum as f64 * INV_Q,
+            sum_u2 as f64 / 2f64 * INV_Q,
+            sum_v2 as f64 / 2f64 * INV_Q,
+        );
         let sum_uu = square_sum(max_w) * max_h as f64 / 4f64;
         let sum_vv = square_sum(max_h) * max_w as f64 / 4f64;
         let slope = |num: f64, den: f64| if den > 0f64 { num / den } else { 0f64 };
@@ -337,8 +344,8 @@ impl DiffPlane {
 
 #[must_use]
 pub(super) fn get_noise_var(
-    source: &Plane<u8>,
-    denoised: &Plane<u8>,
+    source: &Plane<u16>,
+    denoised: &Plane<u16>,
     frame_dims: (usize, usize),
     x_o: usize,
     y_o: usize,
@@ -365,8 +372,11 @@ pub(super) fn get_noise_var(
         }
     }
 
-    let noise_mean = noise_sum as f64 / (max_w * max_h) as f64;
-    noise_mean.mul_add(-noise_mean, noise_var_sum as f64 / (max_w * max_h) as f64)
+    let noise_mean = noise_sum as f64 * INV_Q / (max_w * max_h) as f64;
+    noise_mean.mul_add(
+        -noise_mean,
+        noise_var_sum as f64 * INV_Q * INV_Q / (max_w * max_h) as f64,
+    )
 }
 
 #[cfg(test)]
@@ -378,22 +388,23 @@ mod tests {
     /// The plane fit as the per-pixel f64 sums computed it.
     #[allow(clippy::indexing_slicing, reason = "test reference")]
     fn f64_fit(
-        source: &Plane<u8>,
-        denoised: &Plane<u8>,
+        source: &Plane<u16>,
+        denoised: &Plane<u16>,
         (w, h): (usize, usize),
         (x_o, y_o): (usize, usize),
     ) -> [f64; 3] {
         let (max_w, max_h) = ((w - x_o).min(BLOCK_SIZE), (h - y_o).min(BLOCK_SIZE));
         let (cx, cy) = ((max_w as f64 - 1.0) / 2.0, (max_h as f64 - 1.0) / 2.0);
-        let px = |p: &Plane<u8>, x: usize, y: usize| {
+        let px = |p: &Plane<u16>, x: usize, y: usize| {
             p.data()[p.geometry().data_origin() + y * p.geometry().stride() + x]
         };
         let (mut sum, mut su, mut sv, mut suu, mut svv) = (0f64, 0f64, 0f64, 0f64, 0f64);
         for y in 0..max_h {
             for x in 0..max_w {
                 let (u, v) = (x as f64 - cx, y as f64 - cy);
-                let d = f64::from(px(source, x_o + x, y_o + y))
-                    - f64::from(px(denoised, x_o + x, y_o + y));
+                let d = (f64::from(px(source, x_o + x, y_o + y))
+                    - f64::from(px(denoised, x_o + x, y_o + y)))
+                    * INV_Q;
                 sum += d;
                 su += u * d;
                 sv += v * d;
@@ -406,16 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn integer_plane_fit_is_bit_identical_to_the_f64_sums() {
+    fn integer_plane_fit_is_bit_identical_to_the_f64_sums_on_ten_bit_samples() {
         let (w, h) = (100usize, 70usize);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut byte = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            (seed >> 56) as u8
+            (seed >> 54) as u16
         };
-        let mut src = FrameBuilder::new(w, h, ChromaSubsampling::Monochrome, 8)
+        let mut src = FrameBuilder::new(w, h, ChromaSubsampling::Monochrome, 10)
             .build()
             .expect("monochrome frame builds");
         let mut den = src.clone();

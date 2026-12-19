@@ -7,100 +7,93 @@ use rayon::{prelude::*, scope};
 #[cfg(feature = "diff")]
 use v_frame::{frame::Frame, pixel::Pixel, plane::Plane};
 
+/// Bits per sample inside the estimator: 8-bit codes with two fractional bits.
 #[cfg(feature = "diff")]
-pub fn frame_into_u8<T: Pixel + Send + Sync>(
+pub const ESTIMATOR_BIT_DEPTH: usize = 10;
+
+/// The frame as 10-bit samples. Lower bit depths shift up exactly; higher ones round, so a
+/// 10-bit source keeps its full precision instead of being rounded to 8 bits first.
+#[cfg(feature = "diff")]
+pub fn frame_into_q2<T: Pixel + Send + Sync>(
     frame: &Frame<T>,
     bit_depth: usize,
-) -> Cow<'_, Frame<u8>> {
-    if size_of::<T>() == 1 {
-        assert_eq!(bit_depth, 8);
-        // SAFETY: We know from the size check that this must be a `Frame<u8>`
-        Cow::Borrowed(unsafe { &*(frame as *const Frame<T>).cast::<Frame<u8>>() })
-    } else if size_of::<T>() == 2 {
-        use v_frame::{chroma::ChromaSubsampling, frame::FrameBuilder};
+) -> Cow<'_, Frame<u16>> {
+    use v_frame::{chroma::ChromaSubsampling, frame::FrameBuilder};
 
-        assert!(bit_depth > 8 && bit_depth <= 16);
-        let mut u8_frame: Frame<u8> = FrameBuilder::new(
-            frame.y_plane.width(),
-            frame.y_plane.height(),
-            frame.subsampling,
-            8,
-        )
-        .build()
-        .expect("frame should build");
-        let shift = bit_depth - 8usize;
-        if frame.subsampling == ChromaSubsampling::Monochrome {
-            convert_plane_to_u8(&frame.y_plane, &mut u8_frame.y_plane, shift);
-        } else {
-            let in_u = frame
-                .u_plane
-                .as_ref()
-                .expect("unreachable due to subsampling check");
-            let in_v = frame
-                .v_plane
-                .as_ref()
-                .expect("unreachable due to subsampling check");
-            let out_u = u8_frame
-                .u_plane
-                .as_mut()
-                .expect("unreachable due to subsampling check");
-            let out_v = u8_frame
-                .v_plane
-                .as_mut()
-                .expect("unreachable due to subsampling check");
-
-            scope(|s| {
-                s.spawn(|_| convert_plane_to_u8(&frame.y_plane, &mut u8_frame.y_plane, shift));
-                s.spawn(|_| convert_plane_to_u8(in_u, out_u, shift));
-                s.spawn(|_| convert_plane_to_u8(in_v, out_v, shift));
-            });
-        }
-        Cow::Owned(u8_frame)
-    } else {
-        unimplemented!("Bit depths greater than 16 are not currently supported");
+    assert!(
+        (8..=16).contains(&bit_depth),
+        "bit depth {bit_depth} is not supported"
+    );
+    assert!(
+        size_of::<T>() == 2 || bit_depth == 8,
+        "8-bit pixels carry bit depth 8"
+    );
+    if size_of::<T>() == 2 && bit_depth == ESTIMATOR_BIT_DEPTH {
+        // SAFETY: `Pixel` is implemented only for u8 and u16, and the size check rules out u8.
+        return Cow::Borrowed(unsafe { &*(frame as *const Frame<T>).cast::<Frame<u16>>() });
     }
+    let mut out: Frame<u16> = FrameBuilder::new(
+        frame.y_plane.width(),
+        frame.y_plane.height(),
+        frame.subsampling,
+        ESTIMATOR_BIT_DEPTH as u8,
+    )
+    .build()
+    .expect("frame should build");
+    if frame.subsampling == ChromaSubsampling::Monochrome {
+        convert_plane_to_q2(&frame.y_plane, &mut out.y_plane, bit_depth);
+    } else {
+        let in_u = frame
+            .u_plane
+            .as_ref()
+            .expect("unreachable due to subsampling check");
+        let in_v = frame
+            .v_plane
+            .as_ref()
+            .expect("unreachable due to subsampling check");
+        let out_u = out
+            .u_plane
+            .as_mut()
+            .expect("unreachable due to subsampling check");
+        let out_v = out
+            .v_plane
+            .as_mut()
+            .expect("unreachable due to subsampling check");
+        scope(|s| {
+            s.spawn(|_| convert_plane_to_q2(&frame.y_plane, &mut out.y_plane, bit_depth));
+            s.spawn(|_| convert_plane_to_q2(in_u, out_u, bit_depth));
+            s.spawn(|_| convert_plane_to_q2(in_v, out_v, bit_depth));
+        });
+    }
+    Cow::Owned(out)
 }
 
 #[cfg(feature = "diff")]
-fn convert_plane_to_u8<T: Pixel>(in_plane: &Plane<T>, out_plane: &mut Plane<u8>, shift: usize) {
-    debug_assert_eq!(size_of::<T>(), 2);
-
-    let in_geometry = in_plane.geometry();
-    let out_geometry = out_plane.geometry();
-    debug_assert_eq!(in_geometry.width(), out_geometry.width());
-    debug_assert_eq!(in_geometry.height(), out_geometry.height());
-
-    let width = in_geometry.width();
-    let height = in_geometry.height();
-    let in_stride = in_geometry.stride();
-    let out_stride = out_geometry.stride();
-    let in_row_start = in_geometry.stride() * in_geometry.pad_top();
-    let out_row_start = out_geometry.stride() * out_geometry.pad_top();
-
-    // SAFETY: Pixel is implemented only for u8/u16; this function is called only
-    // from the high-bit-depth branch, so T is u16.
-    let in_data = unsafe {
-        std::slice::from_raw_parts(
-            in_plane.data().as_ptr().cast::<u16>(),
-            in_plane.data().len(),
-        )
-    };
-    let in_rows = get_dbg(in_data, in_row_start..);
-    let out_rows = get_dbg_mut(out_plane.data_mut(), out_row_start..);
-
-    out_rows
-        .par_chunks_mut(out_stride)
-        .take(height)
-        .enumerate()
-        .for_each(|(y, out_row)| {
-            let in_visible_start = y * in_stride + in_geometry.pad_left();
-            let in_row = get_dbg(in_rows, in_visible_start..in_visible_start + width);
-            let out_start = out_geometry.pad_left();
-            let out_row = get_dbg_mut(out_row, out_start..out_start + width);
+fn convert_plane_to_q2<T: Pixel>(
+    in_plane: &Plane<T>,
+    out_plane: &mut Plane<u16>,
+    bit_depth: usize,
+) {
+    let max = (1u32 << ESTIMATOR_BIT_DEPTH) - 1;
+    let convert = |v: u16| -> u16 {
+        if bit_depth <= ESTIMATOR_BIT_DEPTH {
+            v << (ESTIMATOR_BIT_DEPTH - bit_depth)
+        } else {
             // Round, don't truncate: truncation shifts every sample down by half a step.
+            let shift = bit_depth - ESTIMATOR_BIT_DEPTH;
             let half = (1u32 << shift) >> 1;
-            for (i, o) in in_row.iter().zip(out_row.iter_mut()) {
-                *o = ((u32::from(*i) + half) >> shift).min(255) as u8;
+            ((u32::from(v) + half) >> shift).min(max) as u16
+        }
+    };
+    let rows: Vec<&[T]> = in_plane.rows().collect();
+    out_plane
+        .rows_mut()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .zip(rows)
+        .for_each(|(out_row, in_row)| {
+            for (o, i) in out_row.iter_mut().zip(in_row) {
+                *o = convert((*i).into());
             }
         });
 }
@@ -159,32 +152,62 @@ pub fn get_dbg_mut<T, I: SliceIndex<[T]>>(
 mod tests {
     use v_frame::{chroma::ChromaSubsampling, frame::FrameBuilder};
 
-    use super::frame_into_u8;
+    use super::frame_into_q2;
 
-    #[test]
-    fn frame_into_u8_preserves_visible_high_bit_depth_pixels_with_padding() {
-        let mut frame = FrameBuilder::new(8, 4, ChromaSubsampling::Yuv420, 10)
+    fn padded_frame(bit_depth: usize) -> v_frame::frame::Frame<u16> {
+        let mut frame = FrameBuilder::new(8, 4, ChromaSubsampling::Yuv420, bit_depth as u8)
             .luma_padding_left(2)
             .luma_padding_right(4)
             .luma_padding_top(2)
             .luma_padding_bottom(2)
             .build::<u16>()
             .expect("valid frame");
-
+        let max = (1usize << bit_depth) - 1;
         for plane_index in 0..3 {
             let plane = frame.plane_mut(plane_index).expect("plane exists");
             for (index, pixel) in plane.pixels_mut().enumerate() {
-                *pixel = ((index * 37 + plane_index * 101) % 1024) as u16;
+                *pixel = ((index * 37 + plane_index * 101) % (max + 1)) as u16;
             }
         }
+        frame
+    }
 
-        let converted = frame_into_u8(&frame, 10);
+    #[test]
+    fn ten_bit_frames_pass_through_unchanged() {
+        let frame = padded_frame(10);
+        let converted = frame_into_q2(&frame, 10);
         for plane_index in 0..3 {
             let input = frame.plane(plane_index).expect("plane exists");
             let output = converted.plane(plane_index).expect("plane exists");
+            assert!(input.pixels().eq(output.pixels()));
+        }
+    }
+
+    #[test]
+    fn twelve_bit_frames_round_to_ten_bits_with_padding() {
+        let frame = padded_frame(12);
+        let converted = frame_into_q2(&frame, 12);
+        for plane_index in 0..3 {
+            let input = frame.plane(plane_index).expect("plane exists");
+            let output = converted.plane(plane_index).expect("plane exists");
+            assert_eq!(input.pixels().len(), output.pixels().len());
             for (i, o) in input.pixels().zip(output.pixels()) {
-                assert_eq!(((i + 2) >> 2).min(255) as u8, o);
+                assert_eq!(((i + 2) >> 2).min(1023), o);
             }
+        }
+    }
+
+    #[test]
+    fn eight_bit_frames_shift_up_exactly() {
+        let mut frame = FrameBuilder::new(6, 4, ChromaSubsampling::Yuv420, 8)
+            .build::<u8>()
+            .expect("valid frame");
+        for (index, pixel) in frame.y_plane.pixels_mut().enumerate() {
+            *pixel = (index * 11 % 256) as u8;
+        }
+        let converted = frame_into_q2(&frame, 8);
+        for (i, o) in frame.y_plane.pixels().zip(converted.y_plane.pixels()) {
+            assert_eq!(u16::from(i) << 2, o);
         }
     }
 }

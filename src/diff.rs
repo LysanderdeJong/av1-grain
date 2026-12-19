@@ -7,7 +7,7 @@ use self::solver::{FlatBlockFinder, NoiseModel};
 use crate::{
     GrainTableSegment,
     profile::{self, MetricId},
-    util::frame_into_u8,
+    util::frame_into_q2,
 };
 
 mod solver;
@@ -81,8 +81,8 @@ impl DiffGenerator {
     ) -> Result<()> {
         let (source, denoised) = profile::time(MetricId::FrameConvert, || {
             join(
-                || frame_into_u8(source, self.source_bit_depth),
-                || frame_into_u8(denoised, self.denoised_bit_depth),
+                || frame_into_q2(source, self.source_bit_depth),
+                || frame_into_q2(denoised, self.denoised_bit_depth),
             )
         });
 
@@ -121,7 +121,7 @@ impl DiffGenerator {
         self.grain_table.push(segment);
     }
 
-    fn diff_frame_internal(&mut self, source: &Frame<u8>, denoised: &Frame<u8>) -> Result<()> {
+    fn diff_frame_internal(&mut self, source: &Frame<u16>, denoised: &Frame<u16>) -> Result<()> {
         profile::time(MetricId::VerifyDimensions, || {
             verify_dimensions_match(source, denoised)
         })?;
@@ -195,7 +195,7 @@ impl PartialEq for NoiseStatus {
     }
 }
 
-fn verify_dimensions_match(source: &Frame<u8>, denoised: &Frame<u8>) -> Result<()> {
+fn verify_dimensions_match(source: &Frame<u16>, denoised: &Frame<u16>) -> Result<()> {
     let res_1 = (source.y_plane.width(), source.y_plane.height());
     let res_2 = (denoised.y_plane.width(), denoised.y_plane.height());
     ensure!(
