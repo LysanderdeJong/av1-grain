@@ -1,4 +1,5 @@
 mod gram;
+mod stability;
 mod util;
 
 use std::ops::{Add, AddAssign};
@@ -330,6 +331,27 @@ fn scale_equation_system(eqns: &mut EquationSystem, scale: f64) {
     for val in &mut eqns.b {
         *val *= scale;
     }
+}
+
+/// Quantize-and-check rounds before the table falls back to white grain.
+const MAX_QUANTIZE_STEPS: usize = 400;
+
+/// Rounds for the chroma coupling and the emitted gains to agree. The shift only moves down
+/// (9 to 6), so it settles within four rounds plus one to confirm.
+const MAX_COUPLING_ROUNDS: usize = 8;
+
+/// The gain AR synthesis applies with `coeffs`, as the strength fit divides by it: at least 1.
+/// Layouts without an impulse response count as 1.
+fn synthesis_gain(coeffs: &[f64]) -> f64 {
+    stability::impulse_metrics(coeffs).map_or(1.0, |m| m.gain.max(1.0))
+}
+
+fn zeroed<const N: usize>(mut coeffs: ArrayVec<i8, N>) -> ArrayVec<i8, N> {
+    let len = coeffs.len();
+    for c in coeffs.iter_mut().take(len) {
+        *c = 0;
+    }
+    coeffs
 }
 
 fn to_coeff(value: f64) -> i8 {
@@ -670,7 +692,8 @@ impl NoiseModel {
                 );
             });
         });
-        let scaling_points_y = scaling_points_y.expect("scope task should set luma scaling points");
+        let mut scaling_points_y =
+            scaling_points_y.expect("scope task should set luma scaling points");
         let mut scaling_points_cb =
             scaling_points_cb.expect("scope task should set Cb scaling points");
         let mut scaling_points_cr =
@@ -694,6 +717,47 @@ impl NoiseModel {
                 scaling_points_cr = silent;
             }
         }
+
+        // Finalise the AR filters before the strength (#427). The strength was compensated for
+        // the float fit's gain; rescale it to the emitted filter's gain.
+        let n_coeff = self.combined_state[0].eqns.n;
+        let ar: [Vec<f64>; 3] = [0, 1, 2]
+            .map(|c| get_dbg(&get_dbg(&self.combined_state, c).eqns.x, ..n_coeff).to_vec());
+        let fitted_gain = ar.clone().map(|c| synthesis_gain(&c));
+        let luma_corr = [1, 2].map(|c| *get_dbg(&get_dbg(&self.combined_state, c).eqns.x, n_coeff));
+        // The chroma luma-coupling term holds luma strength / chroma strength, so it follows the
+        // two planes' rescales. That can move the shared shift and with it the emitted filters,
+        // so repeat until the coupling and the gains agree. The shift may only get coarser: a
+        // finer one can need a shrink whose compensation forces the coarser one again, a cycle.
+        let mut corr_scale = [1.0f64; 2];
+        let mut max_shift = 9u8;
+        let mut rounds = 0usize;
+        let (ar_coeff_shift, ar_coeffs_y, ar_coeffs_cb, ar_coeffs_cr, gain_ratio) = loop {
+            let corr = [0, 1].map(|c| get_dbg(&luma_corr, c) * get_dbg(&corr_scale, c));
+            let (shift, y, cb, cr, emitted) =
+                self.emit_ar_coeffs(ar.clone(), corr, n_coeff, max_shift);
+            max_shift = shift;
+            let gain_ratio: [f64; 3] =
+                [0, 1, 2].map(|c| *get_dbg(&fitted_gain, c) / synthesis_gain(get_dbg(&emitted, c)));
+            let next = [1, 2].map(|c| get_dbg(&gain_ratio, 0) / get_dbg(&gain_ratio, c));
+            rounds += 1;
+            if next == corr_scale || rounds >= MAX_COUPLING_ROUNDS {
+                if next != corr_scale {
+                    log::warn!("chroma luma coupling did not settle; it may be off");
+                }
+                break (shift, y, cb, cr, gain_ratio);
+            }
+            corr_scale = next;
+        };
+        let rescale = |points: &mut Vec<[f64; 2]>, ratio: f64| {
+            for p in points.iter_mut() {
+                p[1] *= ratio;
+            }
+        };
+
+        rescale(&mut scaling_points_y, gain_ratio[0]);
+        rescale(&mut scaling_points_cb, gain_ratio[1]);
+        rescale(&mut scaling_points_cr, gain_ratio[2]);
 
         let mut max_scaling_value: f64 = 1.0e-4f64;
         for p in scaling_points_y
@@ -730,49 +794,6 @@ impl NoiseModel {
             .into_iter()
             .map(map_scaling_point)
             .collect();
-
-        // Convert the ar_coeffs into 8-bit values
-        let n_coeff = self.combined_state[0].eqns.n;
-        let mut max_coeff = 1.0e-4f64;
-        let mut min_coeff = 1.0e-4f64;
-        let mut y_corr = [0f64; 2];
-        let mut avg_luma_strength = 0f64;
-        for c in 0..3 {
-            let eqns = &unsafe { self.combined_state.get_unchecked(c) }.eqns;
-            for i in 0..n_coeff {
-                let xi = *unsafe { eqns.x.get_unchecked(i) };
-                if xi > max_coeff {
-                    max_coeff = xi;
-                }
-                if xi < min_coeff {
-                    min_coeff = xi;
-                }
-            }
-
-            // Since the correlation between luma/chroma was computed in an already
-            // scaled space, we adjust it in the un-scaled space.
-            let solver = &unsafe { self.combined_state.get_unchecked(c) }.strength_solver;
-            let average_strength = solver.average_strength_or_one();
-            if c == 0 {
-                avg_luma_strength = average_strength;
-            } else {
-                let y_corr_cur = unsafe { y_corr.get_unchecked_mut(c - 1) };
-                *y_corr_cur = avg_luma_strength * *unsafe { eqns.x.get_unchecked(n_coeff) }
-                    / average_strength;
-                max_coeff = max_coeff.max(*y_corr_cur);
-                min_coeff = min_coeff.min(*y_corr_cur);
-            }
-        }
-
-        // Shift value: AR coeffs range (values 6-9)
-        // 6: [-2, 2),  7: [-1, 1), 8: [-0.5, 0.5), 9: [-0.25, 0.25)
-        let ar_coeff_shift = (7i32
-            - (1.0f64 + max_coeff.log2().floor()).max((-min_coeff).log2().ceil()) as i32)
-            .clamp(6i32, 9i32) as u8;
-        let scale_ar_coeff = f64::from(1u16 << ar_coeff_shift);
-        let ar_coeffs_y = self.get_ar_coeffs_y(n_coeff, scale_ar_coeff);
-        let ar_coeffs_cb = self.get_ar_coeffs_uv(1, n_coeff, scale_ar_coeff, y_corr);
-        let ar_coeffs_cr = self.get_ar_coeffs_uv(2, n_coeff, scale_ar_coeff, y_corr);
 
         GrainTableSegment {
             random_seed: if start_ts == 0 { DEFAULT_GRAIN_SEED } else { 0 },
@@ -844,37 +865,113 @@ impl NoiseModel {
         (n * n) / 2
     }
 
-    #[must_use]
-    fn get_ar_coeffs_y(&self, n_coeff: usize, scale_ar_coeff: f64) -> ArrayVec<i8, NUM_Y_COEFFS> {
-        assert!(n_coeff <= NUM_Y_COEFFS);
-        let mut coeffs = ArrayVec::new();
-        let eqns = &self.combined_state[0].eqns;
-        for i in 0..n_coeff {
-            let xi = *unsafe { eqns.x.get_unchecked(i) };
-            coeffs.push(to_coeff(scale_ar_coeff * xi));
+    /// Quantize the float AR filters `ar` with the chroma coupling terms `luma_corr` at a shift
+    /// of at most `max_shift`, shrinking
+    /// any plane whose emitted integer filter is outside the stability limits (#427): the
+    /// decoder synthesises the quantized filter, and a coarser shift (down to 1/64) can push a
+    /// fit over them. Returns the shift, the coefficients and the dequantized emitted filters.
+    #[allow(clippy::type_complexity)]
+    fn emit_ar_coeffs(
+        &self,
+        mut ar: [Vec<f64>; 3],
+        luma_corr: [f64; 2],
+        n_coeff: usize,
+        max_shift: u8,
+    ) -> (
+        u8,
+        ArrayVec<i8, NUM_Y_COEFFS>,
+        ArrayVec<i8, NUM_UV_COEFFS>,
+        ArrayVec<i8, NUM_UV_COEFFS>,
+        [Vec<f64>; 3],
+    ) {
+        let mut steps = 0usize;
+        loop {
+            let (shift, y, cb, cr) = self.quantize_ar_coeffs(&ar, luma_corr, max_shift);
+            let scale = f64::from(1u16 << shift);
+            let dequantize = |q: &[i8]| -> Vec<f64> {
+                q.iter()
+                    .take(n_coeff)
+                    .map(|&c| f64::from(c) / scale)
+                    .collect()
+            };
+            let emitted = [dequantize(&y), dequantize(&cb), dequantize(&cr)];
+            let mut emitted_ok = true;
+            for (coeffs, quantized) in ar.iter_mut().zip(&emitted) {
+                if !stability::acceptable(quantized) {
+                    stability::shrink(coeffs);
+                    emitted_ok = false;
+                }
+            }
+            steps += 1;
+            if emitted_ok {
+                return (shift, y, cb, cr, emitted);
+            }
+            if steps > MAX_QUANTIZE_STEPS {
+                log::warn!("quantized AR filter still outside the limits; emitting white grain");
+                return (
+                    shift,
+                    zeroed(y),
+                    zeroed(cb),
+                    zeroed(cr),
+                    [vec![], vec![], vec![]],
+                );
+            }
+            log::debug!("quantized AR filter shrunk to stay within the limits");
         }
-        coeffs
     }
 
-    #[must_use]
-    fn get_ar_coeffs_uv(
+    /// The coefficient shift and the quantized AR coefficients of each plane, for the float
+    /// AR parts `ar` and the chroma planes' luma-correlation terms `luma_corr`, at a shift of
+    /// at most `max_shift`.
+    fn quantize_ar_coeffs(
         &self,
-        channel: usize,
-        n_coeff: usize,
-        scale_ar_coeff: f64,
-        y_corr: [f64; 2],
-    ) -> ArrayVec<i8, NUM_UV_COEFFS> {
-        assert!(n_coeff <= NUM_Y_COEFFS);
-        let mut coeffs = ArrayVec::new();
-        let eqns = &unsafe { self.combined_state.get_unchecked(channel) }.eqns;
-        for i in 0..n_coeff {
-            let xi = *unsafe { eqns.x.get_unchecked(i) };
-            coeffs.push(to_coeff(scale_ar_coeff * xi));
+        ar: &[Vec<f64>; 3],
+        luma_corr: [f64; 2],
+        max_shift: u8,
+    ) -> (
+        u8,
+        ArrayVec<i8, NUM_Y_COEFFS>,
+        ArrayVec<i8, NUM_UV_COEFFS>,
+        ArrayVec<i8, NUM_UV_COEFFS>,
+    ) {
+        let mut max_coeff = 1.0e-4f64;
+        let mut min_coeff = 1.0e-4f64;
+        let mut y_corr = [0f64; 2];
+        let mut avg_luma_strength = 0f64;
+        for (c, coeffs) in ar.iter().enumerate() {
+            for &xi in coeffs {
+                max_coeff = max_coeff.max(xi);
+                min_coeff = min_coeff.min(xi);
+            }
+
+            // Since the correlation between luma/chroma was computed in an already
+            // scaled space, we adjust it in the un-scaled space.
+            let solver = &get_dbg(&self.combined_state, c).strength_solver;
+            let average_strength = solver.average_strength_or_one();
+            if c == 0 {
+                avg_luma_strength = average_strength;
+            } else {
+                let y_corr_cur = get_dbg_mut(&mut y_corr, c - 1);
+                *y_corr_cur = avg_luma_strength * *get_dbg(&luma_corr, c - 1) / average_strength;
+                max_coeff = max_coeff.max(*y_corr_cur);
+                min_coeff = min_coeff.min(*y_corr_cur);
+            }
         }
-        coeffs.push(to_coeff(
-            scale_ar_coeff * *unsafe { y_corr.get_unchecked(channel - 1) },
-        ));
-        coeffs
+
+        // Shift value: AR coeffs range (values 6-9)
+        // 6: [-2, 2),  7: [-1, 1), 8: [-0.5, 0.5), 9: [-0.25, 0.25)
+        let ar_coeff_shift = (7i32
+            - (1.0f64 + max_coeff.log2().floor()).max((-min_coeff).log2().ceil()) as i32)
+            .clamp(6i32, i32::from(max_shift)) as u8;
+        let scale = f64::from(1u16 << ar_coeff_shift);
+        let quantize =
+            |coeffs: &[f64]| -> Vec<i8> { coeffs.iter().map(|&x| to_coeff(scale * x)).collect() };
+        let ar_coeffs_y = quantize(&ar[0]).into_iter().collect();
+        let mut ar_coeffs_cb: ArrayVec<i8, NUM_UV_COEFFS> = quantize(&ar[1]).into_iter().collect();
+        ar_coeffs_cb.push(to_coeff(scale * y_corr[0]));
+        let mut ar_coeffs_cr: ArrayVec<i8, NUM_UV_COEFFS> = quantize(&ar[2]).into_iter().collect();
+        ar_coeffs_cr.push(to_coeff(scale * y_corr[1]));
+        (ar_coeff_shift, ar_coeffs_y, ar_coeffs_cb, ar_coeffs_cr)
     }
 
     // Return true if the noise estimate appears to be different from the combined
@@ -1270,8 +1367,6 @@ impl NoiseModelState {
     pub fn ar_equation_system_solve(&mut self, is_chroma: bool) -> bool {
         // A small ridge keeps near-singular systems solvable without visibly biasing the fit.
         const RIDGE: f64 = 1.0e-3f64;
-        // The AR filter must stay clearly stable: a coefficient sum near 1 synthesises blotches.
-        const MAX_ABS_SUM: f64 = 0.95f64;
 
         let n = self.eqns.n;
         let n_ar = n - usize::from(is_chroma);
@@ -1289,13 +1384,18 @@ impl NoiseModelState {
         if !ret {
             return ret;
         }
-        let coeffs = get_dbg_mut(&mut self.eqns.x, ..n_ar);
-        let abs_sum: f64 = coeffs.iter().map(|x| x.abs()).sum();
-        if abs_sum >= MAX_ABS_SUM {
-            let scale = 0.99f64 * MAX_ABS_SUM / abs_sum;
-            for x in coeffs {
-                *x *= scale;
-            }
+        // Unstable or blotchy fits shrink until they synthesise cleanly; stable film-grain fits
+        // stay whole (#427).
+        let (shrunk, metrics) = stability::stabilize(get_dbg_mut(&mut self.eqns.x, ..n_ar));
+        if shrunk {
+            log::debug!("AR fit shrunk to a stable, non-blotchy filter");
+        }
+        if !is_chroma && let Some(metrics) = metrics {
+            // The strength fit divides by the gain synthesis will apply, which is exactly the
+            // filter's impulse-response gain. The Yule-Walker estimate below only equals it for
+            // an unmodified least-squares solution.
+            self.ar_gain = metrics.gain.max(1.0);
+            return ret;
         }
 
         // Update the AR gain from the equation system as it will be used to fit
@@ -1838,19 +1938,213 @@ mod tests {
         assert!((high - mid).abs() < 0.1, "high {high} vs mid {mid}");
     }
 
-    #[test]
-    fn near_unit_ar_fit_is_shrunk_to_a_stable_filter() {
-        let mut state = NoiseModelState::new(2);
-        // Two strongly correlated neighbours that predict the target almost exactly.
-        for i in 0..200 {
-            let v = f64::from(i % 7) - 3.0;
-            let buffer = [v, v];
-            add_ar_observation_n::<2>(&mut state.eqns, &buffer, v);
-            state.num_observations += 1;
+    /// Fits a lag-3 AR model to a field synthesised from `truth` with unit Gaussian innovations.
+    fn fit_ar(truth: &[f64; 24]) -> NoiseModelState {
+        const W: usize = 160;
+        const H: usize = 160;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut uniform = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        let mut gauss = move || {
+            let (u, v) = (uniform(), uniform());
+            (-2.0 * u.ln()).sqrt() * (2.0 * core::f64::consts::PI * v).cos()
+        };
+        let lag = NOISE_MODEL_LAG as isize;
+        let offsets: Vec<(isize, isize)> = (-lag..=0)
+            .flat_map(|dy| (-lag..=if dy == 0 { -1 } else { lag }).map(move |dx| (dy, dx)))
+            .collect();
+        let mut field = vec![0f64; W * H];
+        let at = |f: &[f64], y: usize, x: usize, (dy, dx): (isize, isize)| {
+            f[y.wrapping_add_signed(dy) * W + x.wrapping_add_signed(dx)]
+        };
+        for y in 3..H {
+            for x in 3..W - 3 {
+                let v = gauss()
+                    + offsets
+                        .iter()
+                        .zip(truth)
+                        .map(|(&o, c)| c * at(&field, y, x, o))
+                        .sum::<f64>();
+                field[y * W + x] = v;
+            }
+        }
+        let mut state = NoiseModelState::new(24);
+        let mut buffer = [0f64; 24];
+        // Skip the start-up rows and columns, where the field has not settled.
+        for y in 24..H {
+            for x in 24..W - 24 {
+                for (b, &o) in buffer.iter_mut().zip(&offsets) {
+                    *b = at(&field, y, x, o);
+                }
+                add_ar_observation_n::<24>(&mut state.eqns, &buffer, field[y * W + x]);
+                state.num_observations += 1;
+            }
         }
         mirror_upper_triangle(&mut state.eqns);
+        state
+    }
+
+    #[test]
+    fn stable_mixed_sign_fit_above_the_old_sum_rule_is_kept() {
+        // Lag-3 fit to the film grain of Dune (2021) 4K: sum(|c|) = 3.36, stable (#427).
+        let truth = [
+            0.0504, -0.0743, 0.0400, 0.0068, 0.1067, -0.0802, 0.0392, -0.0785, 0.1000, 0.0121,
+            -0.1516, -0.2021, 0.1424, -0.0777, 0.0294, 0.0372, -0.2922, 0.5914, 0.1435, -0.0999,
+            0.0505, 0.0640, -0.2461, 0.6439,
+        ];
+        let mut state = fit_ar(&truth);
         assert!(state.ar_equation_system_solve(false));
+        let worst = state
+            .eqns
+            .x
+            .iter()
+            .zip(&truth)
+            .map(|(got, want)| (got - want).abs())
+            .fold(0f64, f64::max);
+        assert!(
+            worst < 0.05,
+            "fit {:?} vs truth, worst tap off by {worst}",
+            state.eqns.x
+        );
         let abs_sum: f64 = state.eqns.x.iter().map(|x| x.abs()).sum();
-        assert!(abs_sum < 0.95, "sum {abs_sum}");
+        assert!(abs_sum > 2.5, "kept whole, sum {abs_sum}");
+        let gain = stability::impulse_metrics(&state.eqns.x)
+            .expect("bounded")
+            .gain;
+        assert!(
+            (state.ar_gain - gain).abs() < 1e-12,
+            "{} vs {gain}",
+            state.ar_gain
+        );
+    }
+
+    #[test]
+    fn blotchy_near_unit_fit_is_shrunk_until_it_synthesises_cleanly() {
+        let mut truth = [0f64; 24];
+        truth[23] = 0.49; // left
+        truth[17] = 0.49; // top
+        let mut state = fit_ar(&truth);
+        assert!(state.ar_equation_system_solve(false));
+        assert!(stability::acceptable(&state.eqns.x), "{:?}", state.eqns.x);
+        assert!(
+            state.eqns.x[23] < 0.45 && state.eqns.x[17] < 0.45,
+            "{:?}",
+            state.eqns.x
+        );
+    }
+
+    /// A table whose luma AR filter is `coeffs` (made acceptable first, as the solve does) and
+    /// whose strength was fitted for a synthesised grain std of `target` at every level.
+    /// `chroma` adds white Cb and Cr grain of that std, coupled to the luma grain by that factor.
+    fn table_for(coeffs: &[f64], target: f64, chroma: Option<(f64, f64)>) -> GrainTableSegment {
+        let mut model = NoiseModel::new();
+        let state = &mut model.combined_state[0];
+        let x = get_dbg_mut(&mut state.eqns.x, ..24);
+        x.copy_from_slice(coeffs);
+        stability::stabilize(x);
+        let gain = synthesis_gain(get_dbg(&state.eqns.x, ..24));
+        let fit = |state: &mut NoiseModelState, strength: f64| {
+            for i in 0..2000 {
+                state
+                    .strength_solver
+                    .add_measurement(20.0 + f64::from(i % 200), strength);
+            }
+            assert!(state.strength_solver.solve());
+        };
+        fit(state, target / gain);
+        if let Some((strength, coupling)) = chroma {
+            for c in 1..3 {
+                let state = get_dbg_mut(&mut model.combined_state, c);
+                *get_dbg_mut(&mut state.eqns.x, 24) = coupling;
+                fit(state, strength);
+            }
+        }
+        model.get_grain_parameters(0, 1)
+    }
+
+    /// Scaling value of `points` at level 128, in grain std units.
+    fn scaling_at_128(seg: &GrainTableSegment, points: &[[u8; 2]]) -> f64 {
+        let i = points.partition_point(|p| p[0] < 128).min(points.len() - 1);
+        f64::from(points[i][1]) / f64::from(1u16 << (seg.scaling_shift - 5))
+    }
+
+    /// Synthesised luma grain std at level 128 of a table: scaling value x emitted filter gain.
+    fn synthesised_std(seg: &GrainTableSegment) -> (f64, Vec<f64>) {
+        let scale = f64::from(1u16 << seg.ar_coeff_shift);
+        let emitted: Vec<f64> = seg
+            .ar_coeffs_y
+            .iter()
+            .map(|&c| f64::from(c) / scale)
+            .collect();
+        let value = scaling_at_128(seg, &seg.scaling_points_y);
+        (value * synthesis_gain(&emitted), emitted)
+    }
+
+    #[test]
+    fn strength_follows_the_emitted_filter_across_quantization_edges() {
+        // AR(1) taps around the tail limit, where 1/128 rounding flips the emitted filter
+        // between passing and needing another shrink step.
+        const TARGET: f64 = 4.0;
+        let mut previous: Option<f64> = None;
+        for step in 0..60 {
+            let left = 0.85 + 0.0005 * f64::from(step);
+            let mut coeffs = [0f64; 24];
+            coeffs[23] = left;
+            let seg = table_for(&coeffs, TARGET, None);
+            let (synth, emitted) = synthesised_std(&seg);
+            let m = stability::impulse_metrics(&emitted).expect("emitted filter is bounded");
+            assert!(stability::within_limits(&m), "left {left}: emitted {m:?}");
+            assert!(
+                (synth / TARGET - 1.0).abs() < 0.03,
+                "left {left}: synthesised std {synth} vs {TARGET}"
+            );
+            if let Some(prev) = previous {
+                assert!(
+                    (synth / prev - 1.0).abs() < 0.03,
+                    "jump at {left}: {prev} -> {synth}"
+                );
+            }
+            previous = Some(synth);
+        }
+    }
+
+    #[test]
+    fn luma_coupling_of_chroma_survives_quantization_edges() {
+        // The same luma sweep, with chroma grain partly made of luma grain. In output units the
+        // chroma grain holds coupling x (Cb scaling / luma scaling) x luma grain, so the coupling
+        // term must follow the luma and chroma strength rescales.
+        // Weaker chroma needs a larger coupling term, which can force a coarser shared shift.
+        const COUPLING: f64 = 0.5;
+        for (strength, step) in [1.125, 1.25, 2.0]
+            .into_iter()
+            .flat_map(|s| (0..60).map(move |i| (s, i)))
+        {
+            let left = 0.85 + 0.0005 * f64::from(step);
+            let mut coeffs = [0f64; 24];
+            coeffs[23] = left;
+            let seg = table_for(&coeffs, 4.0, Some((strength, COUPLING)));
+            let (synth, _) = synthesised_std(&seg);
+            assert!(
+                (synth / 4.0 - 1.0).abs() < 0.03,
+                "left {left}: luma std {synth}"
+            );
+            let shift = f64::from(1u16 << seg.ar_coeff_shift);
+            for (points, coeffs) in [
+                (&seg.scaling_points_cb, &seg.ar_coeffs_cb),
+                (&seg.scaling_points_cr, &seg.ar_coeffs_cr),
+            ] {
+                let corr = f64::from(*coeffs.last().expect("coupling term")) / shift;
+                let effective = corr * scaling_at_128(&seg, points)
+                    / scaling_at_128(&seg, &seg.scaling_points_y);
+                assert!(
+                    (effective / COUPLING - 1.0).abs() < 0.04,
+                    "left {left}, chroma {strength}: effective coupling {effective} vs {COUPLING}"
+                );
+            }
+        }
     }
 }

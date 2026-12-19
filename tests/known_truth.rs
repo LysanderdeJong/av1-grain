@@ -280,6 +280,72 @@ fn ar_sum(seg: &GrainTableSegment) -> f64 {
     raw / 2f64.powi(i32::from(seg.ar_coeff_shift))
 }
 
+/// Lag-3 tap offsets `(dy, dx)` in table order; index 23 is the left neighbour.
+fn lag3_taps() -> Vec<(isize, isize)> {
+    (-3isize..=0)
+        .flat_map(|dy| (-3isize..=if dy == 0 { -1 } else { 3 }).map(move |dx| (dy, dx)))
+        .collect()
+}
+
+/// Grain synthesised by a causal lag-3 AR filter with unit innovations scaled by `innov_std`.
+fn ar_field(rng: &mut Rng, w: usize, h: usize, coeffs: &[f64], innov_std: f64) -> Vec<f64> {
+    let taps = lag3_taps();
+    // Run in from a margin so the visible field has settled.
+    let (m, fw, fh) = (24usize, w + 48, h + 24);
+    let mut field = vec![0.0; fw * fh];
+    for y in 3..fh {
+        for x in 3..fw - 3 {
+            let mut v = innov_std * rng.gaussian();
+            for (&(dy, dx), c) in taps.iter().zip(coeffs) {
+                v += c * field[y.wrapping_add_signed(dy) * fw + x.wrapping_add_signed(dx)];
+            }
+            field[y * fw + x] = v;
+        }
+    }
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (y, x)))
+        .map(|(y, x)| field[(y + m) * fw + x + m])
+        .collect()
+}
+
+/// Impulse response of a lag-3 AR filter: (gain, horizontal and vertical lag-1 correlation).
+fn ar_response(coeffs: &[f64]) -> (f64, f64, f64) {
+    let taps = lag3_taps();
+    let (rows, cols) = (48usize, 96usize);
+    let w = cols + 6;
+    let mut h = vec![0.0; (rows + 3) * w];
+    for y in 3..rows + 3 {
+        for x in 3..cols + 3 {
+            let mut v = if (y, x) == (3, 3 + cols / 2) {
+                1.0
+            } else {
+                0.0
+            };
+            for (&(dy, dx), c) in taps.iter().zip(coeffs) {
+                v += c * h[y.wrapping_add_signed(dy) * w + x.wrapping_add_signed(dx)];
+            }
+            h[y * w + x] = v;
+        }
+    }
+    let at = |y: usize, x: usize| h[y * w + x];
+    let (mut e, mut ch, mut cv) = (0.0, 0.0, 0.0);
+    for y in 3..rows + 2 {
+        for x in 3..cols + 2 {
+            e += at(y, x) * at(y, x);
+            ch += at(y, x) * at(y, x + 1);
+            cv += at(y, x) * at(y + 1, x);
+        }
+    }
+    (e.sqrt(), ch / e, cv / e)
+}
+
+/// The luma AR filter the decoder receives, in real units.
+fn emitted_luma_ar(seg: &GrainTableSegment) -> Vec<f64> {
+    (0..seg.ar_coeffs_y.len())
+        .map(|i| ar_luma(seg, i))
+        .collect()
+}
+
 struct Estimate {
     segments: Vec<GrainTableSegment>,
     frames_without_estimate: usize,
@@ -879,5 +945,55 @@ mod tests {
             seg.scaling_points_cb,
             seg.scaling_points_cr
         );
+    }
+
+    /// K11: coarse film-like grain from a stable mixed-sign lag-3 filter with sum(|c|) = 3.36,
+    /// the least-squares fit to Dune (2021) 4K. The estimator must keep its spatial shape (an
+    /// absolute-sum clamp shrank it about 3.5x, #427) and its strength.
+    #[test]
+    fn k11_coarse_mixed_sign_grain_keeps_its_shape() {
+        const TRUTH: [f64; 24] = [
+            0.0504, -0.0743, 0.0400, 0.0068, 0.1067, -0.0802, 0.0392, -0.0785, 0.1000, 0.0121,
+            -0.1516, -0.2021, 0.1424, -0.0777, 0.0294, 0.0372, -0.2922, 0.5914, 0.1435, -0.0999,
+            0.0505, 0.0640, -0.2461, 0.6439,
+        ];
+        let (truth_gain, truth_h, truth_v) = ar_response(&TRUTH);
+        // Grain std 4 on every level.
+        let innov = 4.0 / truth_gain;
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let pairs: Vec<Pair> = (0..FRAMES)
+            .map(|i| {
+                let noise = ar_field(&mut rng_for(9, i, 0), W, H, &TRUTH, innov);
+                (
+                    frame(&quantize(&clean_y, &noise), &clean_c, &clean_c),
+                    frame(&clean_y, &clean_c, &clean_c),
+                )
+            })
+            .collect();
+        let est = estimate(&pairs, &[]);
+        let emp = empirical_by_level(&pairs, &clean_y);
+        summarize("K11", &est, Some(&emp), &STRIP_LEVELS);
+
+        let seg = first_segment(&est);
+        let (gain, corr_h, corr_v) = ar_response(&emitted_luma_ar(seg));
+        println!(
+            "K11 emitted filter: gain {gain:.3} (truth {truth_gain:.3}), lag-1 corr h {corr_h:.3} \
+             (truth {truth_h:.3}), v {corr_v:.3} (truth {truth_v:.3})"
+        );
+        let mut checks = Checks::default();
+        checks.near("K11 horizontal lag-1 correlation", corr_h, truth_h, 0.05);
+        checks.near("K11 vertical lag-1 correlation", corr_v, truth_v, 0.05);
+        checks.rel("K11 filter gain", gain, truth_gain, 0.1);
+        for level in [56.0, 104.0, 152.0, 200.0] {
+            // Synthesised std = scaling value x filter gain.
+            checks.rel(
+                &format!("K11 synthesised luma std @{level}"),
+                grain_std_y(seg, level) * gain,
+                expected_std(4.0),
+                0.15,
+            );
+        }
+        checks.finish("K11");
     }
 }
