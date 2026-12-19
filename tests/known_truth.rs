@@ -1186,4 +1186,102 @@ mod tests {
             "8-bit source, padded 10-bit denoised"
         );
     }
+
+    /// Luma, Cb and Cr curves are all empty: the segment applies no grain.
+    fn no_grain(seg: &GrainTableSegment) -> bool {
+        seg.scaling_points_y.is_empty()
+            && seg.scaling_points_cb.is_empty()
+            && seg.scaling_points_cr.is_empty()
+    }
+
+    /// Shot A (frames 0-23) has white luma grain of `std_a`; shot B (24-47) is `shot_b`.
+    fn two_shots(std_a: f64, shot_b: impl Fn(usize) -> Pair) -> Estimate {
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let pairs: Vec<Pair> = (0..FRAMES)
+            .map(|i| {
+                if i < 24 {
+                    let noise = white(&mut rng_for(14, i, 0), W * H, std_a);
+                    (
+                        frame(&quantize(&clean_y, &noise), &clean_c, &clean_c),
+                        frame(&clean_y, &clean_c, &clean_c),
+                    )
+                } else {
+                    shot_b(i)
+                }
+            })
+            .collect();
+        estimate(&pairs, &[0, 24])
+    }
+
+    /// K14: a grain shot, then a shot whose source and denoised frames are identical. The
+    /// clean shot is measured as grain-free and must not inherit shot A's grain.
+    #[test]
+    fn k14_clean_shot_after_grain_gets_no_grain() {
+        let gray = flat(W * H, 128);
+        let clean_c = flat(CW * CH, 128);
+        let est = two_shots(5.0, |_| {
+            (
+                frame(&gray, &clean_c, &clean_c),
+                frame(&gray, &clean_c, &clean_c),
+            )
+        });
+        assert_eq!(est.segments.len(), 2);
+        let mut checks = Checks::default();
+        checks.rel(
+            "K14 shot A std @128",
+            grain_std_y(&est.segments[0], 128.0),
+            expected_std(5.0),
+            0.10,
+        );
+        checks.finish("K14");
+        assert!(no_grain(&est.segments[1]), "{:?}", est.segments[1]);
+    }
+
+    /// K20: source and denoised identical throughout: no grain anywhere.
+    #[test]
+    fn k20_identical_sequence_gives_no_grain() {
+        let clean_y = clean_luma(true);
+        let clean_c = flat(CW * CH, 128);
+        let pair = (
+            frame(&clean_y, &clean_c, &clean_c),
+            frame(&clean_y, &clean_c, &clean_c),
+        );
+        let pairs: Vec<Pair> = vec![pair; 8];
+        for boundaries in [&[][..], &[0, 4]] {
+            let est = estimate(&pairs, boundaries);
+            assert!(
+                est.segments.iter().all(no_grain),
+                "{boundaries:?}: {:?}",
+                est.segments
+            );
+        }
+    }
+
+    /// A textured shot gives no estimate but is not clean: it still inherits shot A's grain.
+    #[test]
+    fn textured_shot_after_grain_still_inherits() {
+        let texture = grid(W, H, |x, y| {
+            if (x / 2 + y / 2) % 2 == 0 {
+                40.0
+            } else {
+                200.0
+            }
+        });
+        let clean_c = flat(CW * CH, 128);
+        let est = two_shots(3.0, |i| {
+            let noise = white(&mut rng_for(15, i, 0), W * H, 3.0);
+            (
+                frame(&quantize(&texture, &noise), &clean_c, &clean_c),
+                frame(&texture, &clean_c, &clean_c),
+            )
+        });
+        assert_eq!(est.frames_without_estimate, 24);
+        assert_eq!(est.segments.len(), 2);
+        assert!(!no_grain(&est.segments[0]));
+        assert_eq!(
+            est.segments[1].scaling_points_y,
+            est.segments[0].scaling_points_y
+        );
+    }
 }
