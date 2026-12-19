@@ -1,0 +1,14 @@
+[package]
+name = "grain-fidelity"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Synthetic known-grain cases run through the fork and upstream av1-grain (shot-encoder #437)"
+
+# Standalone: not part of the av1-grain package or its builds.
+[workspace]
+
+[dependencies]
+av1-grain = { path = ".." }
+av1-grain-upstream = { package = "av1-grain", git = "https://github.com/rust-av/av1-grain", rev = "3af392b" }
+num-rational = "0.4"
