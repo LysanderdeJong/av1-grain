@@ -965,9 +965,21 @@ impl NoiseModel {
 
         // Shift value: AR coeffs range (values 6-9)
         // 6: [-2, 2),  7: [-1, 1), 8: [-0.5, 0.5), 9: [-0.25, 0.25)
-        let ar_coeff_shift = (7i32
+        let mut ar_coeff_shift = (7i32
             - (1.0f64 + max_coeff.log2().floor()).max((-min_coeff).log2().ceil()) as i32)
             .clamp(6i32, i32::from(max_shift)) as u8;
+        // That range is of the float values; one that rounds past i8 (0.9977 is 127.7 at shift
+        // 7) takes the next coarser shift (shot-encoder #433). Shift 6 still clamps, warning.
+        let fits = |shift: u8| {
+            let scale = f64::from(1u16 << shift);
+            ar.iter()
+                .flatten()
+                .chain(&y_corr)
+                .all(|&x| (-128f64..=127f64).contains(&(scale * x).round()))
+        };
+        while ar_coeff_shift > 6 && !fits(ar_coeff_shift) {
+            ar_coeff_shift -= 1;
+        }
         let scale = f64::from(1u16 << ar_coeff_shift);
         let quantize =
             |coeffs: &[f64]| -> Vec<i8> { coeffs.iter().map(|&x| to_coeff(scale * x)).collect() };
@@ -2115,6 +2127,28 @@ mod tests {
             }
             previous = Some(synth);
         }
+    }
+
+    #[test]
+    fn the_shift_leaves_room_for_rounding() {
+        // 0.9977 fits [-1, 1) at shift 7 but rounds to 128 there, past i8: take shift 6.
+        let model = NoiseModel::new();
+        let mut luma = vec![0f64; 24];
+        luma[23] = 0.9977;
+        let ar = [luma, vec![0f64; 24], vec![0f64; 24]];
+        let (shift, y, _, _) = model.quantize_ar_coeffs(&ar, [0.0; 2], 9);
+        assert_eq!((shift, y[23]), (6, 64));
+        // At shift 6 there is no coarser step: out-of-range values still clamp.
+        let mut big = vec![0f64; 24];
+        big[23] = 2.5;
+        let ar = [big, vec![0f64; 24], vec![0f64; 24]];
+        let (shift, y, _, _) = model.quantize_ar_coeffs(&ar, [0.0; 2], 9);
+        assert_eq!((shift, y[23]), (6, 127));
+        // Values that round inside the range keep the finer shift.
+        let mut fine = vec![0f64; 24];
+        fine[23] = 0.99;
+        let ar = [fine, vec![0f64; 24], vec![0f64; 24]];
+        assert_eq!(model.quantize_ar_coeffs(&ar, [0.0; 2], 9).0, 7);
     }
 
     #[test]
