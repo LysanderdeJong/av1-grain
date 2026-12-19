@@ -9,8 +9,9 @@ Each case directory <run_dir>/<case>/ holds clean.y4m, source.y4m, one or more
 The synthesized grain is dav1d(grain on) - dav1d(grain off) for the output of
 grav1synth applying each table to a clean AV1 encode of clean.y4m.
 
-meta.json may carry the estimator counters written by main.rs: "fork" (frames,
-frames_without_estimate, segments) and "upstream" (segments only).
+meta.json carries what main.rs writes: "expect", "note", "nominal_chroma_ratio", "shot_starts",
+and the estimator counters "fork" (frames, frames_without_estimate, identical_frames, segments,
+per_segment) and "upstream" (segments only).
 """
 from __future__ import annotations
 
@@ -30,8 +31,10 @@ TILE = 64
 N_RADIAL = 8
 REP_LEVELS = (32, 64, 96, 128, 160, 192)
 FALSE_GRAIN_STD = 0.5
-FALSE_GRAIN_TEXT = f"synth Y std > {FALSE_GRAIN_STD:g}"
+FALSE_GRAIN_TEXT = f"synth std > {FALSE_GRAIN_STD:g} in Y, Cb or Cr"
 ESTIMATORS = ("fork", "upstream")  # table stems whose estimator counters main.rs records
+PLANES = ("Y", "Cb", "Cr")
+CFL_FIELD = 5  # token index of chroma_scaling_from_luma in a `p` line (token 0 is `p`)
 RANGE_NAMES = ("low", "mid", "high")  # |f| < 0.125, 0.125 <= |f| < 0.25, 0.25 <= |f| <= 0.5
 SECTOR_NAMES = ("0°", "45°", "90°", "135°")  # 0° is 0 ±22.5, angles folded to [0, 180)
 NAN = float("nan")
@@ -161,6 +164,10 @@ def covariance(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.mean((a - a.mean()) * (b - b.mean())))
 
 
+def ratio(a: float, b: float) -> float:
+    return a / b if b > 0 else NAN
+
+
 def std_by_level(grain: np.ndarray, clean_y: np.ndarray) -> dict:
     """{bin: (std, n)} for clean-luma bins of width 16 with >= MIN_BIN_SAMPLES."""
     bins = clean_y.astype(np.int32) // BIN_WIDTH
@@ -277,19 +284,36 @@ def measure(gy: np.ndarray, gu: np.ndarray, gv: np.ndarray, clean_y: np.ndarray)
 
 # ---------------------------------------------------------------- tables and outcomes
 
+def points_nonzero(points: list[tuple[int, int]]) -> bool:
+    return any(y != 0 for _, y in points)
+
+
+def seg_nonzero(seg: dict) -> bool:
+    return any(points_nonzero(seg["points"][p]) for p in PLANES)
+
+
 def parse_table(path: Path) -> dict:
-    """ar_coeff_shift values from the `p` lines, and whether any scaling point is nonzero."""
+    """ar_coeff_shift values, and one record per segment (`E` line): its scaling points per plane
+    as (x, y) pairs, and whether chroma follows luma (`p` line)."""
     shifts: set[int] = set()
-    nonzero = False
+    segments: list[dict] = []
     for line in path.read_text(encoding="ascii", errors="replace").splitlines():
         tok = line.split()
         if not tok:
             continue
-        if tok[0] == "p":  # p <lag> <ar_coeff_shift> ...
+        if tok[0] == "E":
+            segments.append({"from_luma": False, "points": {p: [] for p in PLANES}})
+        elif tok[0] == "p":  # p <lag> <ar_coeff_shift> ...
             shifts.add(int(tok[2]))
+            segments[-1]["from_luma"] = int(tok[CFL_FIELD]) != 0
         elif tok[0] in ("sY", "sCb", "sCr"):  # sY <count> x0 y0 x1 y1 ...
-            nonzero = nonzero or any(int(y) != 0 for y in tok[3::2])
-    return {"ar_shift": sorted(shifts), "nonzero": nonzero}
+            vals = [int(v) for v in tok[2:]]
+            segments[-1]["points"][tok[0][1:]] = list(zip(vals[0::2], vals[1::2]))
+    return {
+        "ar_shift": sorted(shifts),
+        "segments": segments,
+        "nonzero": any(seg_nonzero(s) for s in segments),
+    }
 
 
 def classify(nonzero: bool, counters: dict | None) -> str:
@@ -304,9 +328,40 @@ def classify(nonzero: bool, counters: dict | None) -> str:
     return "no trustworthy observations"
 
 
-def false_grain_verdict(std_y: float) -> str:
-    """The one place the false-grain threshold is applied."""
-    return "FALSE GRAIN" if std_y > FALSE_GRAIN_STD else "ok"
+def plane_outcomes(segments: list[dict], counters: dict | None) -> dict[str, str]:
+    """Outcome of each plane. A chroma plane reads `from luma` when every segment sets
+    chroma_scaling_from_luma; otherwise its own scaling points decide, as in classify()."""
+    out = {}
+    for plane in PLANES:
+        scaled = segments
+        if plane != "Y":
+            scaled = [s for s in segments if not s["from_luma"]]
+            if not scaled:
+                out[plane] = "from luma"
+                continue
+        out[plane] = classify(any(points_nonzero(s["points"][plane]) for s in scaled), counters)
+    return out
+
+
+def segment_outcomes(segments: list[dict], per_segment: list[dict]) -> list[str]:
+    """Outcome of each fork segment. `inherited`: no frame of the segment had an estimate, not
+    every frame was identical, and the scaling curves equal the previous segment's (the estimator
+    copied them from it)."""
+    out = []
+    for k, (seg, c) in enumerate(zip(segments, per_segment)):
+        inherited = (k > 0
+                     and c["frames_without_estimate"] == c["frames"]
+                     and c["identical_frames"] < c["frames"]
+                     and seg["points"] == segments[k - 1]["points"])
+        out.append("inherited" if inherited else classify(seg_nonzero(seg), c))
+    return out
+
+
+def false_grain_verdict(std_y: float, std_cb: float, std_cr: float) -> str:
+    """The one place the false-grain threshold is applied: names the planes above it."""
+    over = [name for name, std in (("Y", std_y), ("Cb", std_cb), ("Cr", std_cr))
+            if std > FALSE_GRAIN_STD]
+    return f"FALSE GRAIN ({', '.join(over)})" if over else "ok"
 
 
 # ---------------------------------------------------------------- scoring
@@ -349,6 +404,13 @@ def score_case(case: Path, grav1synth: str) -> dict:
         m.update(parse_table(tbl))
         counters = meta.get(tbl.stem) if tbl.stem in ESTIMATORS else None
         m["outcome"] = classify(m["nonzero"], counters)
+        m["outcome_planes"] = plane_outcomes(m["segments"], counters)
+        m["outcome_segments"] = None
+        per_segment = (counters or {}).get("per_segment")
+        if len(meta.get("shot_starts", [0])) > 1 and per_segment is not None:
+            if len(per_segment) != len(m["segments"]):
+                raise ValueError(f"{tbl}: {len(m['segments'])} segments, meta.json lists {len(per_segment)}")
+            m["outcome_segments"] = segment_outcomes(m["segments"], per_segment)
         tables[tbl.stem] = m
     return {"meta": meta, "truth": truth, "tables": tables, "frames": n_frames, "size": (w, h)}
 
@@ -386,14 +448,17 @@ def render_case(name: str, res: dict) -> str:
     meta, truth, tables = res["meta"], res["truth"], res["tables"]
     expect = meta["expect"]
     cols = ["truth"] + list(tables)
+    starts = meta.get("shot_starts", [0])
     lines = [
         f"## {name}",
         "",
         f"- expect: `{expect}`",
         f"- note: {meta.get('note') or '(none)'}",
         f"- frames: {res['frames']}, size: {res['size'][0]}x{res['size'][1]}",
-        "",
     ]
+    if len(starts) > 1:
+        lines.append(f"- shot starts (fork estimator boundaries): {', '.join(map(str, starts))}")
+    lines.append("")
     if not tables:
         lines += ["No `*.tbl` files found in this case.", ""]
 
@@ -414,6 +479,15 @@ def render_case(name: str, res: dict) -> str:
     val_row("Y std (all)", "std_y")
     val_row("Cb std", "std_cb")
     val_row("Cr std", "std_cr")
+    nominal = meta.get("nominal_chroma_ratio")
+    for plane in ("Cb", "Cr"):
+        rows.append((f"nominal {plane}/Y std ratio (case)",
+                     [fmt(nominal, ".4f")] + ["-"] * len(tables)))
+    for plane in ("Cb", "Cr"):
+        key = f"std_{plane.lower()}"
+        rows.append((f"measured {plane}/Y std ratio",
+                     [fmt(ratio(truth[key], truth["std_y"]), ".4f")]
+                     + [fmt(ratio(m[key], m["std_y"]), ".4f") for m in tables.values()]))
     val_row("lag-1 horizontal (Y)", "lag_h")
     val_row("lag-1 vertical (Y)", "lag_v")
     val_row("shape ratio DoG(1-2)/DoG(0.5-1) (Y)", "shape")
@@ -433,8 +507,15 @@ def render_case(name: str, res: dict) -> str:
     val_row("lag-1 temporal corr (Y, frame t vs t+1)", "temporal_lag1")
     table_row("ar_coeff_shift (p line)", lambda m: fmt_shifts(m["ar_shift"]))
     table_row("outcome", lambda m: m["outcome"])
+    for plane in PLANES:
+        table_row(f"outcome {plane}", lambda m, p=plane: m["outcome_planes"][p])
+    if len(starts) > 1:
+        for k in range(len(starts)):
+            table_row(f"outcome (segment {k + 1})",
+                      lambda m, k=k: m["outcome_segments"][k] if m["outcome_segments"] else "-")
     if expect == "none":
-        table_row(f"verdict ({FALSE_GRAIN_TEXT})", lambda m: false_grain_verdict(m["std_y"]))
+        table_row(f"verdict ({FALSE_GRAIN_TEXT})",
+                  lambda m: false_grain_verdict(m["std_y"], m["std_cb"], m["std_cr"]))
 
     lines.append("| metric | " + " | ".join(cols) + " |")
     lines.append("|" + "---|" * (len(cols) + 1))
@@ -456,7 +537,8 @@ def render_case(name: str, res: dict) -> str:
                 f"lag-1 h diff = {fmt(m['lag_h'] - truth['lag_h'])}; "
                 f"lag-1 v diff = {fmt(m['lag_v'] - truth['lag_v'])}")
         else:
-            lines.append(f"- `{stem}`: synth luma std = {fmt(m['std_y'])} -> {false_grain_verdict(m['std_y'])}")
+            lines.append(f"- `{stem}`: synth std Y/Cb/Cr = {fmt(m['std_y'])}/{fmt(m['std_cb'])}/{fmt(m['std_cr'])} "
+                         f"-> {false_grain_verdict(m['std_y'], m['std_cb'], m['std_cr'])}")
     lines.append("")
     return "\n".join(lines)
 
