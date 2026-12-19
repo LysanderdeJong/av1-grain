@@ -32,6 +32,8 @@ pub struct DiffGenerator {
     grain_table: Vec<GrainTableSegment>,
     boundaries: Vec<usize>,
     frames_without_estimate: usize,
+    /// Reused 10-bit conversions of the source and denoised frames.
+    q2_buffers: [Option<Frame<u16>>; 2],
 }
 
 impl DiffGenerator {
@@ -50,6 +52,7 @@ impl DiffGenerator {
             denoised_bit_depth,
             boundaries: Vec::new(),
             frames_without_estimate: 0,
+            q2_buffers: [None, None],
         }
     }
 
@@ -81,22 +84,31 @@ impl DiffGenerator {
         source: &Frame<T>,
         denoised: &Frame<U>,
     ) -> Result<()> {
-        let (mut source, mut denoised) = profile::time(MetricId::FrameConvert, || {
-            join(
-                || frame_into_q2(source, self.source_bit_depth),
-                || frame_into_q2(denoised, self.denoised_bit_depth),
-            )
-        });
-        // The solver indexes both frames with one stride per plane. Borrowed 10-bit frames keep
-        // their caller's padding, so frames laid out differently are copied to one layout.
-        if !same_layout(&source, &denoised) {
-            (source, denoised) = join(
-                || Cow::Owned(to_owned_q2(&source, ESTIMATOR_BIT_DEPTH)),
-                || Cow::Owned(to_owned_q2(&denoised, ESTIMATOR_BIT_DEPTH)),
-            );
-        }
-
-        self.diff_frame_internal(&source, &denoised)
+        let (source_bd, denoised_bd) = (self.source_bit_depth, self.denoised_bit_depth);
+        let mut buffers = std::mem::take(&mut self.q2_buffers);
+        let result = {
+            let [source_buf, denoised_buf] = &mut buffers;
+            let (source, denoised) = profile::time(MetricId::FrameConvert, || {
+                join(
+                    || frame_into_q2(source, source_bd, source_buf),
+                    || frame_into_q2(denoised, denoised_bd, denoised_buf),
+                )
+            });
+            // The solver indexes both frames with one stride per plane. Borrowed 10-bit frames
+            // keep their caller's padding, so frames laid out differently are copied to one
+            // layout.
+            let (source, denoised) = if same_layout(source, denoised) {
+                (Cow::Borrowed(source), Cow::Borrowed(denoised))
+            } else {
+                join(
+                    || Cow::Owned(to_owned_q2(source, ESTIMATOR_BIT_DEPTH)),
+                    || Cow::Owned(to_owned_q2(denoised, ESTIMATOR_BIT_DEPTH)),
+                )
+            };
+            self.diff_frame_internal(&source, &denoised)
+        };
+        self.q2_buffers = buffers;
+        result
     }
 
     /// Finalize the state of this `DiffGenerator` and return the resulting

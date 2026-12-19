@@ -1,6 +1,6 @@
-use std::slice::SliceIndex;
 #[cfg(feature = "diff")]
-use std::{borrow::Cow, mem::size_of};
+use std::mem::size_of;
+use std::slice::SliceIndex;
 
 #[cfg(feature = "diff")]
 use rayon::{prelude::*, scope};
@@ -12,12 +12,15 @@ use v_frame::{frame::Frame, pixel::Pixel, plane::Plane};
 pub const ESTIMATOR_BIT_DEPTH: usize = 10;
 
 /// The frame as 10-bit samples. Lower bit depths shift up exactly; higher ones round, so a
-/// 10-bit source keeps its full precision instead of being rounded to 8 bits first.
+/// 10-bit source keeps its full precision instead of being rounded to 8 bits first. 10-bit
+/// frames are borrowed; others are converted into `buf`, which is reused while the frame size
+/// stays the same: a fresh 4K allocation per frame costs its page faults every time.
 #[cfg(feature = "diff")]
-pub fn frame_into_q2<T: Pixel + Send + Sync>(
-    frame: &Frame<T>,
+pub fn frame_into_q2<'a, T: Pixel + Send + Sync>(
+    frame: &'a Frame<T>,
     bit_depth: usize,
-) -> Cow<'_, Frame<u16>> {
+    buf: &'a mut Option<Frame<u16>>,
+) -> &'a Frame<u16> {
     assert!(
         (8..=16).contains(&bit_depth),
         "bit depth {bit_depth} is not supported"
@@ -28,24 +31,51 @@ pub fn frame_into_q2<T: Pixel + Send + Sync>(
     );
     if size_of::<T>() == 2 && bit_depth == ESTIMATOR_BIT_DEPTH {
         // SAFETY: `Pixel` is implemented only for u8 and u16, and the size check rules out u8.
-        return Cow::Borrowed(unsafe { &*(frame as *const Frame<T>).cast::<Frame<u16>>() });
+        return unsafe { &*(frame as *const Frame<T>).cast::<Frame<u16>>() };
     }
-    Cow::Owned(to_owned_q2(frame, bit_depth))
+    let fits = buf.as_ref().is_some_and(|b| {
+        b.y_plane.width() == frame.y_plane.width()
+            && b.y_plane.height() == frame.y_plane.height()
+            && b.subsampling == frame.subsampling
+    });
+    if !fits {
+        *buf = Some(new_q2_frame(frame));
+    }
+    let out = buf.as_mut().expect("filled above");
+    convert_frame_to_q2(frame, out, bit_depth);
+    out
 }
 
 /// The frame as a newly allocated 10-bit frame in the default layout.
 #[cfg(feature = "diff")]
 pub fn to_owned_q2<T: Pixel + Send + Sync>(frame: &Frame<T>, bit_depth: usize) -> Frame<u16> {
-    use v_frame::{chroma::ChromaSubsampling, frame::FrameBuilder};
+    let mut out = new_q2_frame(frame);
+    convert_frame_to_q2(frame, &mut out, bit_depth);
+    out
+}
 
-    let mut out: Frame<u16> = FrameBuilder::new(
+/// An empty 10-bit frame of `frame`'s size and subsampling, in the default layout.
+#[cfg(feature = "diff")]
+fn new_q2_frame<T: Pixel>(frame: &Frame<T>) -> Frame<u16> {
+    v_frame::frame::FrameBuilder::new(
         frame.y_plane.width(),
         frame.y_plane.height(),
         frame.subsampling,
         ESTIMATOR_BIT_DEPTH as u8,
     )
     .build()
-    .expect("frame should build");
+    .expect("frame should build")
+}
+
+/// Write `frame`'s visible pixels into `out` (same size) as 10-bit samples.
+#[cfg(feature = "diff")]
+fn convert_frame_to_q2<T: Pixel + Send + Sync>(
+    frame: &Frame<T>,
+    out: &mut Frame<u16>,
+    bit_depth: usize,
+) {
+    use v_frame::chroma::ChromaSubsampling;
+
     if frame.subsampling == ChromaSubsampling::Monochrome {
         convert_plane_to_q2(&frame.y_plane, &mut out.y_plane, bit_depth);
     } else {
@@ -71,7 +101,6 @@ pub fn to_owned_q2<T: Pixel + Send + Sync>(frame: &Frame<T>, bit_depth: usize) -
             s.spawn(|_| convert_plane_to_q2(in_v, out_v, bit_depth));
         });
     }
-    out
 }
 
 /// Whether every plane of `a` and `b` has the same stride and data origin, so one index
@@ -198,7 +227,8 @@ mod tests {
     #[test]
     fn ten_bit_frames_pass_through_unchanged() {
         let frame = padded_frame(10);
-        let converted = frame_into_q2(&frame, 10);
+        let mut buf = None;
+        let converted = frame_into_q2(&frame, 10, &mut buf);
         for plane_index in 0..3 {
             let input = frame.plane(plane_index).expect("plane exists");
             let output = converted.plane(plane_index).expect("plane exists");
@@ -209,7 +239,8 @@ mod tests {
     #[test]
     fn twelve_bit_frames_round_to_ten_bits_with_padding() {
         let frame = padded_frame(12);
-        let converted = frame_into_q2(&frame, 12);
+        let mut buf = None;
+        let converted = frame_into_q2(&frame, 12, &mut buf);
         for plane_index in 0..3 {
             let input = frame.plane(plane_index).expect("plane exists");
             let output = converted.plane(plane_index).expect("plane exists");
@@ -228,7 +259,8 @@ mod tests {
         for (index, pixel) in frame.y_plane.pixels_mut().enumerate() {
             *pixel = (index * 11 % 256) as u8;
         }
-        let converted = frame_into_q2(&frame, 8);
+        let mut buf = None;
+        let converted = frame_into_q2(&frame, 8, &mut buf);
         for (i, o) in frame.y_plane.pixels().zip(converted.y_plane.pixels()) {
             assert_eq!(u16::from(i) << 2, o);
         }
