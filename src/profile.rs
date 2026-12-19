@@ -3,6 +3,7 @@ pub(crate) enum MetricId {
     FrameConvert,
     VerifyDimensions,
     FlatBlockFinder,
+    FlatBlockPersistence,
     NoiseModelUpdate,
     UpdateLatestY,
     UpdateLatestCb,
@@ -42,8 +43,9 @@ mod enabled {
         }
     }
 
-    const METRIC_COUNT: usize = 17;
+    const METRIC_COUNT: usize = 18;
     static METRICS: [Metric; METRIC_COUNT] = [
+        Metric::new(),
         Metric::new(),
         Metric::new(),
         Metric::new(),
@@ -67,6 +69,7 @@ mod enabled {
         "frame_convert",
         "verify_dimensions",
         "flat_block_finder",
+        "flat_block_persistence",
         "noise_model_update",
         "update_latest_y",
         "update_latest_cb",

@@ -1196,9 +1196,15 @@ mod tests {
 
     /// Shot A (frames 0-23) has white luma grain of `std_a`; shot B (24-47) is `shot_b`.
     fn two_shots(std_a: f64, shot_b: impl Fn(usize) -> Pair) -> Estimate {
+        shots(std_a, 24, shot_b)
+    }
+
+    /// Shot A (frames 0-23) has white luma grain of `std_a`; shot B is `b_len` frames of
+    /// `shot_b` (called with the frame index).
+    fn shots(std_a: f64, b_len: usize, shot_b: impl Fn(usize) -> Pair) -> Estimate {
         let clean_y = clean_luma(false);
         let clean_c = flat(CW * CH, 128);
-        let pairs: Vec<Pair> = (0..FRAMES)
+        let pairs: Vec<Pair> = (0..24 + b_len)
             .map(|i| {
                 if i < 24 {
                     let noise = white(&mut rng_for(14, i, 0), W * H, std_a);
@@ -1276,12 +1282,207 @@ mod tests {
                 frame(&texture, &clean_c, &clean_c),
             )
         });
-        assert_eq!(est.frames_without_estimate, 24);
+        // The textured shot, plus the clip's first frame, which has no previous spectrum.
+        assert_eq!(est.frames_without_estimate, 25);
         assert_eq!(est.segments.len(), 2);
         assert!(!no_grain(&est.segments[0]));
         assert_eq!(
             est.segments[1].scaling_points_y,
             est.segments[0].scaling_points_y
         );
+    }
+
+    /// Flat 128 luma with white grain of std sqrt(8), plus a diagonal grating of amplitude 8
+    /// (period 6 px) over the left `coverage` of the frame that the denoiser removed. `moving`
+    /// shifts the grating 1 px per frame.
+    fn removed_texture(case: u64, coverage: f64, moving: bool) -> Estimate {
+        let pairs: Vec<Pair> = (0..FRAMES)
+            .map(|i| texture_frame(case, i, coverage, moving))
+            .collect();
+        estimate(&pairs, &[])
+    }
+
+    /// Frame `i` of [`removed_texture`].
+    fn texture_frame(case: u64, i: usize, coverage: f64, moving: bool) -> Pair {
+        let clean_c = flat(CW * CH, 128);
+        let shift = if moving { i } else { 0 };
+        let noise = white(&mut rng_for(case, i, 0), W * H, 8f64.sqrt());
+        let textured: Vec<f64> = (0..W * H)
+            .map(|p| {
+                let (x, y) = (p % W, p / W);
+                let t = if (x as f64) < coverage * W as f64 {
+                    8.0 * (std::f64::consts::TAU * (x + y + shift) as f64 / 6.0).sin()
+                } else {
+                    0.0
+                };
+                t + noise[p]
+            })
+            .collect();
+        (
+            frame(&quantize(&flat(W * H, 128), &textured), &clean_c, &clean_c),
+            frame(&flat(W * H, 128), &clean_c, &clean_c),
+        )
+    }
+
+    /// Shot B's segment without its timing, to compare a shot analysed alone and after a cut.
+    fn untimed(seg: &GrainTableSegment) -> GrainTableSegment {
+        GrainTableSegment {
+            start_time: 0,
+            end_time: 0,
+            random_seed: 0,
+            ..seg.clone()
+        }
+    }
+
+    /// Spectral history resets at a cut (#435 review): a shot of removed texture after a grain
+    /// shot inherits shot A instead of learning its first frame's texture as grain.
+    #[test]
+    fn removed_texture_after_grain_inherits() {
+        let est = two_shots(5.0, |i| texture_frame(19, i, 1.0, true));
+        assert_eq!(est.frames_without_estimate, 25);
+        assert_eq!(
+            est.segments[1].scaling_points_y,
+            est.segments[0].scaling_points_y
+        );
+    }
+
+    /// Half the frame is removed texture after a grain shot: shot B is estimated from the clean
+    /// half only, exactly as when analysed alone.
+    #[test]
+    fn partial_removed_texture_after_grain_matches_alone() {
+        for (coverage, case) in [(0.5, 21), (1.0, 22)] {
+            let b_len = 6;
+            let after = shots(5.0, b_len, |i| texture_frame(case, i - 24, coverage, true));
+            let alone_pairs: Vec<Pair> = (0..b_len)
+                .map(|i| texture_frame(case, i, coverage, true))
+                .collect();
+            let alone = estimate(&alone_pairs, &[]);
+            assert_eq!(
+                after.frames_without_estimate - 1,
+                alone.frames_without_estimate,
+                "coverage {coverage}: same frames qualify"
+            );
+            if coverage < 1.0 {
+                assert_eq!(untimed(&after.segments[1]), untimed(&alone.segments[0]));
+                let mut checks = Checks::default();
+                checks.rel(
+                    "partial texture after grain: std @128",
+                    grain_std_y(&after.segments[1], 128.0),
+                    expected_std(8f64.sqrt()),
+                    0.10,
+                );
+                checks.finish("partial texture after grain");
+            }
+        }
+    }
+
+    /// Genuine anisotropic grain after a cut: shot B gets its own strength and shape; only the
+    /// first frame of each shot lacks history.
+    #[test]
+    fn genuine_grain_after_cut_keeps_strength_and_shape() {
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let innov = 3.0 * (1.0f64 - 0.64).sqrt();
+        let est = two_shots(5.0, |i| {
+            let noise = ar1_rows(&mut rng_for(23, i, 0), W, H, 0.8, innov);
+            (
+                frame(&quantize(&clean_y, &noise), &clean_c, &clean_c),
+                frame(&clean_y, &clean_c, &clean_c),
+            )
+        });
+        assert_eq!(est.frames_without_estimate, 2);
+        let seg = &est.segments[1];
+        let (gain, corr_h, _) = ar_response(&emitted_luma_ar(seg));
+        let mut checks = Checks::default();
+        checks.rel(
+            "grain after cut: synthesised std @128",
+            grain_std_y(seg, 128.0) * gain,
+            expected_std(3.0),
+            0.10,
+        );
+        checks.near("grain after cut: horizontal lag-1", corr_h, 0.8, 0.08);
+        checks.finish("grain after cut");
+    }
+
+    /// A one-frame shot has no previous frame to compare with: no estimate, so it inherits the
+    /// previous shot's grain (the documented fallback), even when it has grain of its own.
+    #[test]
+    fn one_frame_shot_inherits() {
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let est = shots(5.0, 1, |i| {
+            let noise = white(&mut rng_for(24, i, 0), W * H, 2.0);
+            (
+                frame(&quantize(&clean_y, &noise), &clean_c, &clean_c),
+                frame(&clean_y, &clean_c, &clean_c),
+            )
+        });
+        assert_eq!(est.frames_without_estimate, 2);
+        assert_eq!(est.segments.len(), 2);
+        assert_eq!(
+            est.segments[1].scaling_points_y,
+            est.segments[0].scaling_points_y
+        );
+    }
+
+    /// K15: texture the denoiser removed from half the frame is not learned as grain (#435).
+    /// Before, the 128-level std came out at 5.0 instead of 2.83.
+    #[test]
+    fn k15_removed_texture_is_not_grain() {
+        for (case, moving) in [(15, true), (16, false)] {
+            let est = removed_texture(case, 0.5, moving);
+            let mut checks = Checks::default();
+            checks.exact("K15/16 segment count", est.segments.len(), 1);
+            checks.rel(
+                &format!("K15/16 std @128 (moving {moving})"),
+                grain_std_y(&est.segments[0], 128.0),
+                expected_std(8f64.sqrt()),
+                0.10,
+            );
+            checks.finish("K15/16");
+        }
+    }
+
+    /// K15: with the texture everywhere there is nothing to measure: no grain rather than the
+    /// texture (before: std 7.5).
+    #[test]
+    fn k15_texture_everywhere_gives_no_estimate() {
+        let est = removed_texture(17, 1.0, true);
+        assert_eq!(est.frames_without_estimate, FRAMES);
+        assert!(grain_std_y(&est.segments[0], 128.0) < 0.3);
+    }
+
+    /// K17: strongly anisotropic grain (horizontal AR(1) 0.8) is grain, not structure: every
+    /// frame after the first gives an estimate and the strength holds.
+    #[test]
+    fn k17_anisotropic_grain_still_qualifies() {
+        let clean_y = clean_luma(false);
+        let clean_c = flat(CW * CH, 128);
+        let innov = 3.0 * (1.0f64 - 0.64).sqrt();
+        let pairs: Vec<Pair> = (0..FRAMES)
+            .map(|i| {
+                let noise = ar1_rows(&mut rng_for(18, i, 0), W, H, 0.8, innov);
+                (
+                    frame(&quantize(&clean_y, &noise), &clean_c, &clean_c),
+                    frame(&clean_y, &clean_c, &clean_c),
+                )
+            })
+            .collect();
+        let est = estimate(&pairs, &[]);
+        assert_eq!(
+            est.frames_without_estimate, 1,
+            "only the first frame lacks a previous one"
+        );
+        let mut checks = Checks::default();
+        let seg = &est.segments[0];
+        let (gain, corr_h, _) = ar_response(&emitted_luma_ar(seg));
+        checks.rel(
+            "K17 synthesised std @128",
+            grain_std_y(seg, 128.0) * gain,
+            expected_std(3.0),
+            0.10,
+        );
+        checks.near("K17 horizontal lag-1 correlation", corr_h, 0.8, 0.08);
+        checks.finish("K17");
     }
 }

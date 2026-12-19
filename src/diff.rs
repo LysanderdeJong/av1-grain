@@ -5,13 +5,17 @@ use num_rational::Rational64;
 use rayon::join;
 use v_frame::{frame::Frame, pixel::Pixel};
 
-use self::solver::{FlatBlockFinder, NoiseModel};
+use self::{
+    persistence::PersistenceFilter,
+    solver::{FlatBlockFinder, NoiseModel},
+};
 use crate::{
     GrainTableSegment,
     profile::{self, MetricId},
     util::{ESTIMATOR_BIT_DEPTH, frame_into_q2, same_layout, to_owned_q2},
 };
 
+mod persistence;
 mod solver;
 
 const BLOCK_SIZE: usize = 32;
@@ -31,6 +35,7 @@ pub struct DiffGenerator {
     /// absence of grain, not a missing estimate.
     segment_clean: bool,
     flat_block_finder: FlatBlockFinder,
+    persistence: PersistenceFilter,
     noise_model: NoiseModel,
     grain_table: Vec<GrainTableSegment>,
     boundaries: Vec<usize>,
@@ -47,6 +52,7 @@ impl DiffGenerator {
             frame_count: 0,
             fps,
             flat_block_finder: FlatBlockFinder::new(),
+            persistence: PersistenceFilter::new(),
             noise_model: NoiseModel::new(),
             grain_table: Vec::new(),
             prev_timestamp: 0,
@@ -171,9 +177,18 @@ impl DiffGenerator {
             verify_dimensions_match(source, denoised)
         })?;
 
-        let (flat_blocks, num_flat_blocks) = profile::time(MetricId::FlatBlockFinder, || {
+        let (mut flat_blocks, _) = profile::time(MetricId::FlatBlockFinder, || {
             self.flat_block_finder
                 .run(&source.y_plane, &denoised.y_plane)
+        });
+        // A new shot starts without spectral history: its first frame must not qualify by
+        // differing from the previous shot's last one.
+        if self.boundaries.binary_search(&self.frame_count).is_ok() {
+            self.persistence.reset();
+        }
+        let num_flat_blocks = profile::time(MetricId::FlatBlockPersistence, || {
+            self.persistence
+                .apply(&source.y_plane, &denoised.y_plane, &mut flat_blocks)
         });
         log::debug!("Num flat blocks: {num_flat_blocks}");
 
