@@ -3,14 +3,19 @@
 //!
 //! A flat denoised block can still hide texture the denoiser removed (fabric, hair, sand,
 //! halos at edges); the estimator would learn it as grain. Film grain is independent from frame
-//! to frame, so for each spectral bin of a grain block, `r = P_t / (P_t + P_{t-1})` is uniform
-//! on (0, 1) whatever the grain's spectrum (coarse, anisotropic, level-dependent): the
-//! power-weighted mean of `|r - 1/2|` is 1/4. Removed structure keeps its power spectrum from
-//! frame to frame (also when it moves), so the statistic drops towards 0.
+//! to frame. If a bin's power is exponentially distributed (Gaussian grain) and independent
+//! between the two frames with the same mean, `r = P_t / (P_t + P_{t-1})` is uniform on (0, 1)
+//! and the power-weighted mean of `|r - 1/2|` is 1/4, for any stationary grain spectrum.
+//! Temporally correlated grain, duplicated frames, temporal denoising, changing grain strength
+//! or non-Gaussian grain can lower it. Removed structure keeps its power spectrum from frame to
+//! frame (also when it moves), so the statistic drops towards 0.
 //!
-//! A block is kept only when the same block was flat in the previous frame and the statistic
-//! stays above [`MIN_SPECTRAL_CHANGE`]. Motion and cuts make spectra differ, which keeps blocks:
-//! the filter fails towards the unfiltered estimate.
+//! A block is kept only when the same block was flat in the previous frame of the same shot and
+//! the statistic stays above [`MIN_SPECTRAL_CHANGE`]. History resets at shot boundaries and when
+//! the block grid changes, so a shot's first frame never qualifies by differing from another
+//! shot; a one-frame shot gives no estimate and inherits the previous shot's grain. Motion and
+//! undetected cuts make spectra differ, which keeps blocks: the filter fails towards the
+//! unfiltered estimate.
 
 // The FFT indexes fixed-size `B`x`B` arrays with computed offsets; an out-of-range index is a
 // bug the spectrum test catches, not an input condition.
@@ -19,14 +24,15 @@
 use rayon::prelude::*;
 use v_frame::plane::Plane;
 
-const B: usize = 32;
+const B: usize = super::BLOCK_SIZE;
 const N: usize = B * B;
 /// Columns kept of the real input's Hermitian spectrum: 0..=B/2.
 const HALF: usize = B / 2 + 1;
 /// Spectrum length per block.
 const S: usize = HALF * B;
-/// Grain gives 0.25 (1st percentile 0.20 for coarse AR grain at the stability limit), removed
-/// texture about 0.08.
+/// An empirical classification threshold, not a physical bound: on synthetic and Dune (2021)
+/// footage, independent grain scored about 0.25 (1st percentile 0.20 for coarse AR grain at the
+/// stability limit) and removed texture about 0.08.
 const MIN_SPECTRAL_CHANGE: f32 = 0.15;
 
 pub(super) struct PersistenceFilter {
@@ -36,6 +42,8 @@ pub(super) struct PersistenceFilter {
     cur_valid: Vec<bool>,
     prev: Vec<f32>,
     prev_valid: Vec<bool>,
+    /// Block grid (columns, rows) the spectra were taken on.
+    grid: (usize, usize),
     twiddles: [(f32, f32); B / 2],
 }
 
@@ -46,11 +54,17 @@ impl PersistenceFilter {
             cur_valid: Vec::new(),
             prev: Vec::new(),
             prev_valid: Vec::new(),
+            grid: (0, 0),
             twiddles: std::array::from_fn(|k| {
                 let a = -std::f64::consts::TAU * k as f64 / B as f64;
                 (a.cos() as f32, a.sin() as f32)
             }),
         }
+    }
+
+    /// Forget the previous frame's spectra (a shot boundary); keeps the buffers.
+    pub(super) fn reset(&mut self) {
+        self.prev_valid.fill(false);
     }
 
     /// Clear the flag of every block in `flat` (255 = flat, indexed like `FlatBlockFinder::run`)
@@ -62,13 +76,15 @@ impl PersistenceFilter {
         flat: &mut [u8],
     ) -> usize {
         let blocks = flat.len();
-        if self.prev_valid.len() != blocks {
+        let grid = (source.width().div_ceil(B), source.height().div_ceil(B));
+        if self.grid != grid || self.prev_valid.len() != blocks {
+            self.grid = grid;
             self.prev = vec![0.0; blocks * S];
             self.prev_valid = vec![false; blocks];
             self.cur = vec![0.0; blocks * S];
             self.cur_valid = vec![false; blocks];
         }
-        let blocks_w = source.width().div_ceil(B);
+        let blocks_w = grid.0;
         let (width, height) = (source.width(), source.height());
         let twiddles = &self.twiddles;
         self.cur
@@ -234,6 +250,61 @@ mod tests {
 
     fn twiddles() -> [(f32, f32); B / 2] {
         PersistenceFilter::new().twiddles
+    }
+
+    /// Flat denoised plane at 512 and a source with independent noise per call.
+    fn noisy(w: usize, h: usize, seed: &mut u64) -> (Plane<u16>, Plane<u16>) {
+        let build = || {
+            v_frame::frame::FrameBuilder::new(
+                w,
+                h,
+                v_frame::chroma::ChromaSubsampling::Monochrome,
+                10,
+            )
+            .build::<u16>()
+            .expect("frame")
+            .y_plane
+        };
+        let mut source = build();
+        let mut denoised = build();
+        let values: Vec<u16> = std::iter::repeat_with(|| {
+            *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            500 + (*seed >> 60) as u16
+        })
+        .take(w * h)
+        .collect();
+        source.copy_from_slice(&values).expect("size");
+        denoised.copy_from_slice(&vec![507; w * h]).expect("size");
+        (source, denoised)
+    }
+
+    /// 16x8 and 8x16 blocks: same count, different grid. The first frame at the new size has
+    /// no history, the second does.
+    #[test]
+    fn grid_change_with_equal_block_count_drops_history() {
+        let mut filter = PersistenceFilter::new();
+        let mut seed = 1;
+        let mut kept = |w: usize, h: usize| {
+            let (s, d) = noisy(w, h, &mut seed);
+            filter.apply(&s, &d, &mut [255; 128])
+        };
+        assert_eq!(kept(512, 256), 0);
+        assert_eq!(kept(512, 256), 128);
+        assert_eq!(kept(256, 512), 0);
+        assert_eq!(kept(256, 512), 128);
+    }
+
+    #[test]
+    fn reset_drops_history() {
+        let mut filter = PersistenceFilter::new();
+        let mut seed = 2;
+        for expected in [0, 128] {
+            let (s, d) = noisy(512, 256, &mut seed);
+            assert_eq!(filter.apply(&s, &d, &mut [255; 128]), expected);
+        }
+        filter.reset();
+        let (s, d) = noisy(512, 256, &mut seed);
+        assert_eq!(filter.apply(&s, &d, &mut [255; 128]), 0);
     }
 
     #[test]

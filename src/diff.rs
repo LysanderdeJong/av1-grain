@@ -181,6 +181,11 @@ impl DiffGenerator {
             self.flat_block_finder
                 .run(&source.y_plane, &denoised.y_plane)
         });
+        // A new shot starts without spectral history: its first frame must not qualify by
+        // differing from the previous shot's last one.
+        if self.boundaries.binary_search(&self.frame_count).is_ok() {
+            self.persistence.reset();
+        }
         let num_flat_blocks = profile::time(MetricId::FlatBlockPersistence, || {
             self.persistence
                 .apply(&source.y_plane, &denoised.y_plane, &mut flat_blocks)
