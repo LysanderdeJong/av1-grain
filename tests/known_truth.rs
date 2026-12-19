@@ -986,11 +986,11 @@ mod tests {
         );
     }
 
-    /// K9: coarse film-like grain from a stable mixed-sign lag-3 filter with sum(|c|) = 3.36,
+    /// K11: coarse film-like grain from a stable mixed-sign lag-3 filter with sum(|c|) = 3.36,
     /// the least-squares fit to Dune (2021) 4K. The estimator must keep its spatial shape (an
     /// absolute-sum clamp shrank it about 3.5x, #427) and its strength.
     #[test]
-    fn k9_coarse_mixed_sign_grain_keeps_its_shape() {
+    fn k11_coarse_mixed_sign_grain_keeps_its_shape() {
         const TRUTH: [f64; 24] = [
             0.0504, -0.0743, 0.0400, 0.0068, 0.1067, -0.0802, 0.0392, -0.0785, 0.1000, 0.0121,
             -0.1516, -0.2021, 0.1424, -0.0777, 0.0294, 0.0372, -0.2922, 0.5914, 0.1435, -0.0999,
@@ -1012,28 +1012,28 @@ mod tests {
             .collect();
         let est = estimate(&pairs, &[]);
         let emp = empirical_by_level(&pairs, &clean_y);
-        summarize("K9", &est, Some(&emp), &STRIP_LEVELS);
+        summarize("K11", &est, Some(&emp), &STRIP_LEVELS);
 
         let seg = first_segment(&est);
         let (gain, corr_h, corr_v) = ar_response(&emitted_luma_ar(seg));
         println!(
-            "K9 emitted filter: gain {gain:.3} (truth {truth_gain:.3}), lag-1 corr h {corr_h:.3} \
+            "K11 emitted filter: gain {gain:.3} (truth {truth_gain:.3}), lag-1 corr h {corr_h:.3} \
              (truth {truth_h:.3}), v {corr_v:.3} (truth {truth_v:.3})"
         );
         let mut checks = Checks::default();
-        checks.near("K9 horizontal lag-1 correlation", corr_h, truth_h, 0.05);
-        checks.near("K9 vertical lag-1 correlation", corr_v, truth_v, 0.05);
-        checks.rel("K9 filter gain", gain, truth_gain, 0.1);
+        checks.near("K11 horizontal lag-1 correlation", corr_h, truth_h, 0.05);
+        checks.near("K11 vertical lag-1 correlation", corr_v, truth_v, 0.05);
+        checks.rel("K11 filter gain", gain, truth_gain, 0.1);
         for level in [56.0, 104.0, 152.0, 200.0] {
             // Synthesised std = scaling value x filter gain.
             checks.rel(
-                &format!("K9 synthesised luma std @{level}"),
+                &format!("K11 synthesised luma std @{level}"),
                 grain_std_y(seg, level) * gain,
                 expected_std(4.0),
                 0.15,
             );
         }
-        checks.finish("K9");
+        checks.finish("K11");
     }
 
     /// K10: faint correlated grain in a 10-bit source, below one 8-bit code (std 0.6 codes,

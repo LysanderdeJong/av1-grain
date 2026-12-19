@@ -338,6 +338,23 @@ fn scale_equation_system(eqns: &mut EquationSystem, scale: f64) {
     }
 }
 
+/// Quantize-and-check rounds before the table falls back to white grain.
+const MAX_QUANTIZE_STEPS: usize = 400;
+
+/// The gain AR synthesis applies with `coeffs`, as the strength fit divides by it: at least 1.
+/// Layouts without an impulse response count as 1.
+fn synthesis_gain(coeffs: &[f64]) -> f64 {
+    stability::impulse_metrics(coeffs).map_or(1.0, |m| m.gain.max(1.0))
+}
+
+fn zeroed<const N: usize>(mut coeffs: ArrayVec<i8, N>) -> ArrayVec<i8, N> {
+    let len = coeffs.len();
+    for c in coeffs.iter_mut().take(len) {
+        *c = 0;
+    }
+    coeffs
+}
+
 fn to_coeff(value: f64) -> i8 {
     let rounded = value.round() as i32;
     if !(-128..=127).contains(&rounded) {
@@ -676,7 +693,8 @@ impl NoiseModel {
                 );
             });
         });
-        let scaling_points_y = scaling_points_y.expect("scope task should set luma scaling points");
+        let mut scaling_points_y =
+            scaling_points_y.expect("scope task should set luma scaling points");
         let mut scaling_points_cb =
             scaling_points_cb.expect("scope task should set Cb scaling points");
         let mut scaling_points_cr =
@@ -700,6 +718,63 @@ impl NoiseModel {
                 scaling_points_cr = silent;
             }
         }
+
+        // Finalise the AR filters before the strength: the decoder synthesises the quantized
+        // filter, and a coarser shift (down to 1/64) can push a fit over the limits, so the
+        // emitted integer filters are checked too and shrunk until they pass (#427). The
+        // strength was compensated for the float fit's gain; rescale it to the emitted gain.
+        let n_coeff = self.combined_state[0].eqns.n;
+        let mut ar: [Vec<f64>; 3] = [0, 1, 2]
+            .map(|c| get_dbg(&get_dbg(&self.combined_state, c).eqns.x, ..n_coeff).to_vec());
+        let fitted_gain = ar.clone().map(|c| synthesis_gain(&c));
+        let luma_corr = [1, 2].map(|c| *get_dbg(&get_dbg(&self.combined_state, c).eqns.x, n_coeff));
+        let mut steps = 0usize;
+        let (ar_coeff_shift, ar_coeffs_y, ar_coeffs_cb, ar_coeffs_cr, emitted) = loop {
+            let (shift, y, cb, cr) = self.quantize_ar_coeffs(&ar, luma_corr);
+            let scale = f64::from(1u16 << shift);
+            let dequantize = |q: &[i8]| -> Vec<f64> {
+                q.iter()
+                    .take(n_coeff)
+                    .map(|&c| f64::from(c) / scale)
+                    .collect()
+            };
+            let emitted = [dequantize(&y), dequantize(&cb), dequantize(&cr)];
+            let mut emitted_ok = true;
+            for (coeffs, quantized) in ar.iter_mut().zip(&emitted) {
+                if !stability::acceptable(quantized) {
+                    stability::shrink(coeffs);
+                    emitted_ok = false;
+                }
+            }
+            steps += 1;
+            if emitted_ok || steps > MAX_QUANTIZE_STEPS {
+                if !emitted_ok {
+                    log::warn!(
+                        "quantized AR filter still outside the limits; emitting white grain"
+                    );
+                    break (
+                        shift,
+                        zeroed(y),
+                        zeroed(cb),
+                        zeroed(cr),
+                        [vec![], vec![], vec![]],
+                    );
+                }
+                break (shift, y, cb, cr, emitted);
+            }
+            log::debug!("quantized AR filter shrunk to stay within the limits");
+        };
+        let gain_ratio: [f64; 3] =
+            [0, 1, 2].map(|c| *get_dbg(&fitted_gain, c) / synthesis_gain(get_dbg(&emitted, c)));
+        let rescale = |points: &mut Vec<[f64; 2]>, ratio: f64| {
+            for p in points.iter_mut() {
+                p[1] *= ratio;
+            }
+        };
+
+        rescale(&mut scaling_points_y, gain_ratio[0]);
+        rescale(&mut scaling_points_cb, gain_ratio[1]);
+        rescale(&mut scaling_points_cr, gain_ratio[2]);
 
         let mut max_scaling_value: f64 = 1.0e-4f64;
         for p in scaling_points_y
@@ -736,44 +811,6 @@ impl NoiseModel {
             .into_iter()
             .map(map_scaling_point)
             .collect();
-
-        // Convert the ar_coeffs into 8-bit values. The decoder synthesises the quantized filter,
-        // and a coarser shift (down to 1/64) can push a stable fit over the edge, so the emitted
-        // integer filters are checked too and shrunk until they pass (#427).
-        let n_coeff = self.combined_state[0].eqns.n;
-        let mut ar: [Vec<f64>; 3] = [0, 1, 2]
-            .map(|c| get_dbg(&get_dbg(&self.combined_state, c).eqns.x, ..n_coeff).to_vec());
-        let luma_corr = [1, 2].map(|c| *get_dbg(&get_dbg(&self.combined_state, c).eqns.x, n_coeff));
-        let (ar_coeff_shift, ar_coeffs_y, ar_coeffs_cb, ar_coeffs_cr) = loop {
-            let (shift, y, cb, cr) = self.quantize_ar_coeffs(&ar, luma_corr);
-            let scale = f64::from(1u16 << shift);
-            let mut emitted_ok = true;
-            for (plane, coeffs) in ar.iter_mut().enumerate() {
-                let quantized: Vec<f64> = match plane {
-                    0 => y.iter().map(|&c| f64::from(c) / scale).collect(),
-                    1 => cb
-                        .iter()
-                        .take(n_coeff)
-                        .map(|&c| f64::from(c) / scale)
-                        .collect(),
-                    _ => cr
-                        .iter()
-                        .take(n_coeff)
-                        .map(|&c| f64::from(c) / scale)
-                        .collect(),
-                };
-                if !stability::acceptable(&quantized) {
-                    log::debug!("quantized AR filter of plane {plane} shrunk to stay stable");
-                    for c in coeffs.iter_mut() {
-                        *c *= 0.9f64;
-                    }
-                    emitted_ok = false;
-                }
-            }
-            if emitted_ok {
-                break (shift, y, cb, cr);
-            }
-        };
 
         GrainTableSegment {
             random_seed: if start_ts == 0 { DEFAULT_GRAIN_SEED } else { 0 },
@@ -1309,13 +1346,11 @@ impl NoiseModelState {
         }
         // Unstable or blotchy fits shrink until they synthesise cleanly; stable film-grain fits
         // stay whole (#427).
-        let coeffs = get_dbg_mut(&mut self.eqns.x, ..n_ar);
-        if stability::make_acceptable(coeffs) {
+        let (shrunk, metrics) = stability::stabilize(get_dbg_mut(&mut self.eqns.x, ..n_ar));
+        if shrunk {
             log::debug!("AR fit shrunk to a stable, non-blotchy filter");
         }
-        if !is_chroma
-            && let Some(metrics) = stability::impulse_metrics(get_dbg(&self.eqns.x, ..n_ar))
-        {
+        if !is_chroma && let Some(metrics) = metrics {
             // The strength fit divides by the gain synthesis will apply, which is exactly the
             // filter's impulse-response gain. The Yule-Walker estimate below only equals it for
             // an unmodified least-squares solution.
@@ -1960,5 +1995,65 @@ mod tests {
             "{:?}",
             state.eqns.x
         );
+    }
+
+    /// A table whose luma AR filter is `coeffs` (made acceptable first, as the solve does) and
+    /// whose strength was fitted for a synthesised grain std of `target` at every level.
+    fn table_for(coeffs: &[f64], target: f64) -> GrainTableSegment {
+        let mut model = NoiseModel::new();
+        let state = &mut model.combined_state[0];
+        let x = get_dbg_mut(&mut state.eqns.x, ..24);
+        x.copy_from_slice(coeffs);
+        stability::stabilize(x);
+        let gain = synthesis_gain(get_dbg(&state.eqns.x, ..24));
+        for i in 0..2000 {
+            state
+                .strength_solver
+                .add_measurement(20.0 + f64::from(i % 200), target / gain);
+        }
+        assert!(state.strength_solver.solve());
+        model.get_grain_parameters(0, 1)
+    }
+
+    /// Synthesised luma grain std at level 128 of a table: scaling value x emitted filter gain.
+    fn synthesised_std(seg: &GrainTableSegment) -> (f64, Vec<f64>) {
+        let scale = f64::from(1u16 << seg.ar_coeff_shift);
+        let emitted: Vec<f64> = seg
+            .ar_coeffs_y
+            .iter()
+            .map(|&c| f64::from(c) / scale)
+            .collect();
+        let points = &seg.scaling_points_y;
+        let i = points.partition_point(|p| p[0] < 128).min(points.len() - 1);
+        let value = f64::from(points[i][1]) / f64::from(1u16 << (seg.scaling_shift - 5));
+        (value * synthesis_gain(&emitted), emitted)
+    }
+
+    #[test]
+    fn strength_follows_the_emitted_filter_across_quantization_edges() {
+        // AR(1) taps around the tail limit, where 1/128 rounding flips the emitted filter
+        // between passing and needing another shrink step.
+        const TARGET: f64 = 4.0;
+        let mut previous: Option<f64> = None;
+        for step in 0..60 {
+            let left = 0.85 + 0.0005 * f64::from(step);
+            let mut coeffs = [0f64; 24];
+            coeffs[23] = left;
+            let seg = table_for(&coeffs, TARGET);
+            let (synth, emitted) = synthesised_std(&seg);
+            let m = stability::impulse_metrics(&emitted).expect("emitted filter is bounded");
+            assert!(stability::within_limits(&m), "left {left}: emitted {m:?}");
+            assert!(
+                (synth / TARGET - 1.0).abs() < 0.03,
+                "left {left}: synthesised std {synth} vs {TARGET}"
+            );
+            if let Some(prev) = previous {
+                assert!(
+                    (synth / prev - 1.0).abs() < 0.03,
+                    "jump at {left}: {prev} -> {synth}"
+                );
+            }
+            previous = Some(synth);
+        }
     }
 }
