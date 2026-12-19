@@ -9,7 +9,7 @@
 //! - `source.y4m`: clean + grain; the true grain is `source - clean`,
 //! - `fork.tbl`, `upstream.tbl`: the estimated tables,
 //! - `meta.json`: `expect` ("grain" | "none"), `note`, `fork` (`frames`,
-//!   `frames_without_estimate`, `segments`) and `upstream` (`segments`; upstream has no
+//!   `frames_without_estimate`, `identical_frames` (source == denoised), `segments`) and `upstream` (`segments`; upstream has no
 //!   frame counter).
 //!
 //! The estimators get `source` and `denoised`. `denoised` is `clean`, except in the texture
@@ -161,7 +161,7 @@ fn cases() -> Vec<Case> {
             frozen: false,
         },
         Case {
-            name: "k13_luma_only_control",
+            name: "k13_active_chroma",
             note: "K13 luma filter with white chroma std 1.0 (chroma active, despite the name): luma precision with active vs silent chroma",
             picture: Picture::Strips,
             luma: Grain::Ar(precise, 4.0),
@@ -231,10 +231,30 @@ fn cases() -> Vec<Case> {
             frozen: true,
         },
         texture("k15_texture_000", "white std 2.83, no texture", 0.0, true),
-        texture("k15_texture_125", "white std 2.83, moving grating over 12.5% removed", 0.125, true),
-        texture("k15_texture_500", "white std 2.83, moving grating over 50% removed", 0.5, true),
-        texture("k15_texture_1000", "white std 2.83, moving grating everywhere removed", 1.0, true),
-        texture("k16_static_texture_500", "white std 2.83, static grating over 50% removed", 0.5, false),
+        texture(
+            "k15_texture_125",
+            "white std 2.83, moving grating over 12.5% removed",
+            0.125,
+            true,
+        ),
+        texture(
+            "k15_texture_500",
+            "white std 2.83, moving grating over 50% removed",
+            0.5,
+            true,
+        ),
+        texture(
+            "k15_texture_1000",
+            "white std 2.83, moving grating everywhere removed",
+            1.0,
+            true,
+        ),
+        texture(
+            "k16_static_texture_500",
+            "white std 2.83, static grating over 50% removed",
+            0.5,
+            false,
+        ),
     ]
 }
 
@@ -300,13 +320,18 @@ fn grain(g: Grain, rng: &mut Rng, w: usize, h: usize) -> Vec<f64> {
         Grain::White(std) => (0..w * h).map(|_| std * rng.gaussian()).collect(),
         Grain::Ar(coeffs, std) => {
             let scale = std / ar_gain(coeffs);
-            ar_field(rng, w, h, coeffs).into_iter().map(|v| v * scale).collect()
+            ar_field(rng, w, h, coeffs)
+                .into_iter()
+                .map(|v| v * scale)
+                .collect()
         }
     }
 }
 
 fn to_u8(v: &[f64]) -> Vec<u8> {
-    v.iter().map(|x| x.round().clamp(0.0, 255.0) as u8).collect()
+    v.iter()
+        .map(|x| x.round().clamp(0.0, 255.0) as u8)
+        .collect()
 }
 
 fn add(a: &[f64], b: &[f64]) -> Vec<f64> {
@@ -318,8 +343,16 @@ fn frame(y: &[u8], c: [&[u8]; 2]) -> Frame<u8> {
         .build()
         .expect("frame builds");
     f.y_plane.copy_from_slice(y).expect("luma size");
-    f.u_plane.as_mut().expect("Cb").copy_from_slice(c[0]).expect("Cb size");
-    f.v_plane.as_mut().expect("Cr").copy_from_slice(c[1]).expect("Cr size");
+    f.u_plane
+        .as_mut()
+        .expect("Cb")
+        .copy_from_slice(c[0])
+        .expect("Cb size");
+    f.v_plane
+        .as_mut()
+        .expect("Cr")
+        .copy_from_slice(c[1])
+        .expect("Cr size");
     f
 }
 
@@ -349,11 +382,14 @@ fn run(case: &Case, dir: &Path) {
     let fps = Rational64::new(24, 1);
     let mut fork = av1_grain::DiffGenerator::new(fps, 8, 8);
     let mut upstream = av1_grain_upstream::DiffGenerator::new(fps, 8, 8);
+    let mut identical_frames = 0;
     for i in 0..FRAMES {
         // A frozen case draws every frame's noise from the seed of frame 0.
         let frame_seed = if case.frozen { 0 } else { i as u64 };
         let seed = |plane: u64| Rng::new(frame_seed << 8 ^ plane ^ 0x437 << 40);
-        let tex = case.texture.map_or_else(|| vec![0.0; W * H], |t| texture(t, i));
+        let tex = case
+            .texture
+            .map_or_else(|| vec![0.0; W * H], |t| texture(t, i));
         let picture_y = add(&base, &tex);
         let source_y = add(&picture_y, &grain(case.luma, &mut seed(0), W, H));
         let source_c = [1, 2].map(|p| add(&flat_c, &grain(case.chroma, &mut seed(p), CW, CH)));
@@ -363,6 +399,9 @@ fn run(case: &Case, dir: &Path) {
         source_y4m.frame([&source_y, &source_c[0], &source_c[1]]);
         let src = frame(&source_y, [&source_c[0], &source_c[1]]);
         let den = frame(&denoised_y, [&clean_c, &clean_c]);
+        if source_y == denoised_y && source_c.iter().all(|c| *c == clean_c) {
+            identical_frames += 1;
+        }
         fork.diff_frame(&src, &den).expect("fork diff");
         upstream.diff_frame(&src, &den).expect("upstream diff");
     }
@@ -379,7 +418,7 @@ fn run(case: &Case, dir: &Path) {
         "grain"
     };
     let fork_json = format!(
-        "{{\"frames\": {FRAMES}, \"frames_without_estimate\": {fork_without_estimate}, \"segments\": {}}}",
+        "{{\"frames\": {FRAMES}, \"frames_without_estimate\": {fork_without_estimate}, \"identical_frames\": {identical_frames}, \"segments\": {}}}",
         fork_table.len()
     );
     let upstream_json = format!("{{\"segments\": {}}}", upstream_table.len());
@@ -395,7 +434,9 @@ fn run(case: &Case, dir: &Path) {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let run_dir = args.next().expect("usage: grain-fidelity <run_dir> [filter]");
+    let run_dir = args
+        .next()
+        .expect("usage: grain-fidelity <run_dir> [filter]");
     let filter = args.next().unwrap_or_default();
     for case in cases().iter().filter(|c| c.name.contains(&filter)) {
         eprintln!("{}", case.name);

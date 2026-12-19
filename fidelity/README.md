@@ -17,7 +17,7 @@ Per case, the report gives truth and each table:
 - `ar_coeff_shift` from each table's `p` line.
 - Outcome per table:
   - `measured grain`: some luma or chroma scaling point is nonzero.
-  - `measured absence`: no nonzero point, and at least one frame gave an estimate.
+  - `measured absence`: no nonzero point, and at least one frame gave an estimate or every frame's source equals its denoised frame (#436).
   - `no trustworthy observations`: no nonzero point, and no frame gave an estimate.
   - `unknown`: the estimator has no counter (upstream records segments only; extra tables such as `fork_main.tbl` have none).
 

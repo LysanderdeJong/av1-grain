@@ -297,7 +297,8 @@ def classify(nonzero: bool, counters: dict | None) -> str:
         return "measured grain"
     if not counters or "frames" not in counters or "frames_without_estimate" not in counters:
         return "unknown"
-    if counters["frames_without_estimate"] < counters["frames"]:
+    if (counters.get("identical_frames") == counters["frames"]
+            or counters["frames_without_estimate"] < counters["frames"]):
         return "measured absence"
     return "no trustworthy observations"
 
